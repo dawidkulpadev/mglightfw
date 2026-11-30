@@ -21,39 +21,87 @@
 #ifndef MGLIGHTFW_WIFIMANAGER_H
 #define MGLIGHTFW_WIFIMANAGER_H
 
-#include <WiFi.h>
-#include <WebServer.h>
+#include <atomic>
+#include <cstdint>
+#include <string>
 
-#define WIFI_CONNECT_MAX_DURATION_MS        (15*1000ul)           // 15s
-#define WIFI_NTP_MAX_RETIRES                1
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+
+namespace connectivity {
+
+enum class WiFiState : uint8_t {
+    Idle,
+    Connecting,
+    NtpSyncing,
+    Ready,
+    ConnectFailed
+};
+
+struct WiFiTimeouts {
+    uint32_t connectTimeoutMs = 15000;
+    uint32_t ntpTimeoutMs     = 15000;
+    uint8_t  maxNtpRetries    = 1;
+};
 
 class WiFiManager {
 public:
-    enum class WiFiState {Init, Connecting, NTPSyncing, NTPSyncFailed, Ready, ConnectFailed};
-    void startConnect(const std::string &timezone, const std::string &wifiSSID, const std::string &wifiPsk);
+    static constexpr uint32_t   WORKER_STACK_BYTES = 4096;
+    static constexpr UBaseType_t WORKER_PRIORITY   = 5;
+    static constexpr BaseType_t WORKER_CORE        = (portNUM_PROCESSORS > 1) ? 1 : 0;
+    static constexpr uint32_t   POLL_INTERVAL_MS   = 50;
+    static constexpr uint32_t   STOP_TIMEOUT_MS    = 3000;
+    static constexpr int64_t    MIN_VALID_UNIX_SEC = 1700000000LL; // 2023-11-14
+
+    WiFiManager();
+    ~WiFiManager();
+
+    WiFiManager(const WiFiManager&) = delete;
+    WiFiManager& operator=(const WiFiManager&) = delete;
+    WiFiManager(WiFiManager&&) = delete;
+    WiFiManager& operator=(WiFiManager&&) = delete;
+
+    bool startConnect(const std::string& timezone,
+                      const std::string& ssid,
+                      const std::string& psk,
+                      const WiFiTimeouts& timeouts = WiFiTimeouts{});
+
     void stop();
 
-    bool isConnected();
-    bool isRunning();
-    bool hasFailed();
+    WiFiState getState() const;
+    bool isConnected() const;
+    bool isWifiLinkUp() const;
+    bool isRunning() const;
+    bool hasFailed() const;
+    bool isTimeSynced() const;
+    uint32_t getOverallFails() const;
+
+    bool getUnixTime(uint64_t& outUnixSec) const;
 
 private:
-    WiFiState state= WiFiState::Init;
-    uint32_t overallFails=0;
-    uint8_t ntpRetriesCnt=0;
+    static void workerTaskEntry(void* arg);
+    void workerLoop();
+    static void shutdownRadio();
+    static uint32_t nowMs();
 
-    bool runMainLoop=false;
-    bool loopRunning=false;
+    SemaphoreHandle_t lifecycleMtx_ = nullptr;
+    TaskHandle_t      taskHandle_   = nullptr;
 
-    uint32_t timeSyncStartMs;
-    uint32_t connectStartMs;
+    std::atomic<WiFiState> state_{WiFiState::Idle};
+    std::atomic<bool>      running_{false};
+    std::atomic<bool>      stopRequested_{false};
+    std::atomic<bool>      workerExited_{true};
+    std::atomic<bool>      timeSynced_{false};
+    std::atomic<uint32_t>  overallFails_{0};
 
-    std::string tz;
-    std::string ssid;
-    std::string psk;
-
-    void loop();
+    // Konfiguracja zapisywana przed startem taska, potem tylko do odczytu w workerLoop()
+    std::string  tz_;
+    std::string  ssid_;
+    std::string  psk_;
+    WiFiTimeouts timeouts_{};
 };
 
+} // namespace connectivity
 
 #endif //MGLIGHTFW_WIFIMANAGER_H

@@ -21,89 +21,126 @@
 #ifndef MGLIGHTFW_CONNECTIVITYSERVER_H
 #define MGLIGHTFW_CONNECTIVITYSERVER_H
 
-#include "../bleln/BLELNServer.h"
-#include "DeviceConfig.h"
-#include "SuperString.h"
-#include "config.h"
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+
+#include "../bleln/BLELNIdentity.h"
+#include "../bleln/BLELNRadio.h"
+#include "../bleln/BLELNServerTransport.h"
+#include "ConnectivityProtocol.h"
+#include "HttpApiClient.h"
 #include "WiFiManager.h"
-#include <HTTPClient.h>
-#include <WiFiClientSecure.h>
-#include "caCertsBundle.h"
-#include <HTTPUpdate.h>
-#include "Connectivity.h"
 
-#define BLELN_SERVER_SEARCH_INTERVAL_MS     (5*60000)   // 5 min
+namespace connectivity {
 
-struct APITalkRequest {
-    uint16_t h;
-    uint16_t id;
-    char method;
-    char *mac; // malloc/free
-    char *picklock; // malloc/free
-    char *apiPoint; // malloc/free
-    char *data; // malloc/free
+struct ServerConfig {
+    std::string      serviceUuid;                     // np. BLELN_HTTP_REQUESTER_UUID
+    std::string      advName;                         // Nazwa w Scan Response (pusta = domyślna z BLELNRadio)
+    HttpClientConfig httpConfig{};
+    bool             allowDemotion            = true; // true dla roli AUTO, false dla wymuszonego SERVER
+    uint32_t         otherServerCheckIntervalMs = 300000; // 5 min
+    uint32_t         otherServerScanDurationMs  = 5000;
+    uint32_t         drainTimeoutMs             = 10000;  // Maksymalny czas na dokończenie bieżących requestów przed degradacją
 };
 
-struct APITalkResponse {
-    uint16_t h;
-    uint16_t id;
-    uint8_t errc;   // Error code: 0 - no error, 1 - WiFi error, 2 - HTTP Connect error, 3 - Server error
-    uint16_t respCode;
-    char *data;
+struct ServerEvents {
+    std::function<void(uint16_t requestId, ApiError err, uint16_t httpStatus, const std::string& body)> onLocalApiResponse;
+    std::function<void()> onDemotionRequested; // Wykryto inny serwer o wyższym priorytecie (MAC) i opróżniono kolejki
+    std::function<void()> onWifiUnavailable;   // WiFiManager zgłosił ConnectFailed
+    // Opcjonalny hook pod przyszłe OTA (zwraca gotową odpowiedź na OtaChunkRequest)
+    std::function<OtaChunkResponseMsg(const OtaChunkRequestMsg& req)> onOtaChunkRequest;
 };
 
 class ConnectivityServer {
 public:
-    enum class ServerModeState {Init, Idle, OtherBLELNServerFound};
+    enum class State : uint8_t {
+        Stopped,
+        Active,
+        ScanningOtherServer,
+        DrainingForDemotion
+    };
 
-    ConnectivityServer(BLELNServer *blelnServer, DeviceConfig *deviceConfig, WiFiManager *wifiManager,
-                       Connectivity::OnApiResponseCb onApiResponse,
-                       Connectivity::RequestModeChangeCb requestModeChange);
+    ConnectivityServer(bleln::BLELNRadio& radio,
+                       const bleln::BLELNIdentity& identity,
+                       WiFiManager& wifiManager,
+                       HttpApiClient& httpClient);
+    ~ConnectivityServer();
+
+    ConnectivityServer(const ConnectivityServer&) = delete;
+    ConnectivityServer& operator=(const ConnectivityServer&) = delete;
+    ConnectivityServer(ConnectivityServer&&) = delete;
+    ConnectivityServer& operator=(ConnectivityServer&&) = delete;
+
+    bool start(const ServerConfig& config, ServerEvents events);
+    void stop();
     void loop();
-    void apiTalksWorker();
-    void requestApiTalk(char method, const char *mac, const char *picklock, const std::string &point, const std::string &data);
+
+    uint16_t requestLocalApiTalk(HttpMethod method,
+                                 const std::string& endpoint,
+                                 const std::string& picklock,
+                                 const std::string& payload);
+
+    State getState() const;
+    bool isRunning() const;
+
 private:
-    DeviceConfig *config;
+    struct PeerRecord {
+        std::string       macHex;
+        bleln::DeviceType deviceType = bleln::DeviceType::Unknown;
+        int32_t           userId     = bleln::BLELNIdentity::UNASSIGNED_USER_ID;
+    };
 
-    BLELNServer *blelnServer;
+    void onPeerAuthorised(const bleln::PeerInfo& peer);
+    void onPeerDisconnected(uint16_t connHandle);
+    void onBleMessage(uint16_t connHandle, const uint8_t* data, size_t len);
+    void onHttpResponse(const HttpApiResponse& resp);
 
-    ServerModeState state;                            // State in server mode
+    void handleApiRequestPacket(uint16_t connHandle, const uint8_t* data, size_t len);
+    void handleNtpRequestPacket(uint16_t connHandle);
+    void handleOtaRequestPacket(uint16_t connHandle, const uint8_t* data, size_t len);
 
-    // Callbacks
-    Connectivity::OnApiResponseCb oar; // On API Response callback
-    Connectivity::RequestModeChangeCb rmc;
+    void sendBleApiError(uint16_t connHandle, uint16_t requestId, ApiError err);
+    void deliverLocalResponses();
+    void startOtherServerScan(uint32_t now);
+    bool peerHasHigherPriority(const NimBLEAddress& otherAddr) const;
 
-    void finish();
-    void switchToClient();
-    void onMessageReceived(uint16_t cliH, const std::string &msg);
-    void handleAPIResponse();
-    // Server mode variables
-    unsigned long lastServerSearch= 0;
+    static uint32_t nowMs();
 
-    // API Talk mathods
-    void appendToAPITalksRequestQueue(uint16_t h, uint16_t id, const std::string& apiPoint, char method, const std::string &mac, const std::string &picklock, const std::string &data);
-    void appendToAPITalksResponseQueue(uint16_t h, uint16_t id, uint8_t errc, uint16_t respCode, const String& data);
+    bleln::BLELNRadio&          radio_;
+    const bleln::BLELNIdentity& identity_;
+    WiFiManager&                wifiManager_;
+    HttpApiClient&              httpClient_;
+    bleln::BLELNServerTransport transport_;
 
-    // API Talk variables
-    bool runAPITalksWorker;
-    QueueHandle_t apiTalksRequestQueue;
-    QueueHandle_t apiTalksResponseQueue;
+    ServerConfig config_{};
+    ServerEvents events_{};
 
-    // DEBUG
-    unsigned long lastWaterMarkPrint=0;
+    mutable SemaphoreHandle_t mutex_ = nullptr;
 
-    WiFiManager *wm;
+    // Dane współdzielone z wątkami BLELN_Srv / HttpApi / nimble_host
+    std::map<uint16_t, PeerRecord> peers_;
+    std::deque<HttpApiResponse>    localResponses_;
+    bool                           scanFinished_             = false;
+    bool                           higherPriorityServerFound_ = false;
+    uint16_t                       nextLocalReqId_           = 1;
 
-    char updateCacheData[1024]{};
-    uint16_t updateCacheSector=0;
-    uint32_t updateCacheFwId=0;
-
-    uint16_t updateReqSector=0;
-    uint32_t updateReqFwId=0;
-    uint16_t updateReqPage=0;
-
+    // state machine
+    std::atomic<State> state_{State::Stopped};
+    uint32_t           lastOtherServerCheckMs_ = 0;
+    uint32_t           stateEnteredMs_         = 0;
+    bool               wifiFailureReported_    = false;
 };
+
+} // namespace connectivity
 
 
 #endif //MGLIGHTFW_CONNECTIVITYSERVER_H

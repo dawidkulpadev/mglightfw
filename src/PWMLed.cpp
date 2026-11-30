@@ -28,8 +28,7 @@ PWMLed::PWMLed(uint8_t ch, uint8_t pin, uint16_t freq) {
 }
 
 void PWMLed::start() {
-    ledcSetup(this->ch, this->freq, 14);
-    ledcAttachPin(this->pin, this->ch);
+    ledcAttachChannel(this->pin,this->freq, 14,this->ch);
 
     setIntensity(100.0);
 }

@@ -17,279 +17,484 @@
 
     Please feel free to contact me at any time by email <dawidkulpadev@gmail.com>
 */
-
-#include <memory>
-#include <utility>
 #include "ConnectivityServer.h"
 
-ConnectivityServer::ConnectivityServer(BLELNServer *blelnServer, DeviceConfig *deviceConfig,
-                                       WiFiManager *wifiManager, Connectivity::OnApiResponseCb onApiResponse,
-                                       Connectivity::RequestModeChangeCb requestModeChange) {
-    this->blelnServer= blelnServer;
-    oar= std::move(onApiResponse);
-    rmc= std::move(requestModeChange);
-    config= deviceConfig;
-    state= ServerModeState::Init;
-    runAPITalksWorker= false;
-    apiTalksRequestQueue= nullptr;
-    apiTalksResponseQueue= nullptr;
-    wm= wifiManager;
+#include <utility>
+
+#include <esp_timer.h>
+
+namespace connectivity {
+
+// ============================================================================
+// Cykl życia
+// ============================================================================
+
+ConnectivityServer::ConnectivityServer(bleln::BLELNRadio& radio,
+                                       const bleln::BLELNIdentity& identity,
+                                       WiFiManager& wifiManager,
+                                       HttpApiClient& httpClient)
+    : radio_(radio),
+      identity_(identity),
+      wifiManager_(wifiManager),
+      httpClient_(httpClient),
+      transport_(radio, identity) {
+    mutex_ = xSemaphoreCreateMutex();
 }
+
+ConnectivityServer::~ConnectivityServer() {
+    stop();
+    if (mutex_ != nullptr) {
+        vSemaphoreDelete(mutex_);
+        mutex_ = nullptr;
+    }
+}
+
+bool ConnectivityServer::start(const ServerConfig& config, ServerEvents events) {
+    if (state_.load() != State::Stopped) {
+        stop();
+    }
+
+    if (mutex_ == nullptr || config.serviceUuid.empty() || config.httpConfig.baseUrl.empty()) {
+        return false;
+    }
+
+    config_ = config;
+    events_ = std::move(events);
+
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(500)) == pdTRUE) {
+        peers_.clear();
+        localResponses_.clear();
+        scanFinished_              = false;
+        higherPriorityServerFound_ = false;
+        xSemaphoreGive(mutex_);
+    }
+
+    const bool httpStarted = httpClient_.start(
+        config_.httpConfig,
+        [this](const HttpApiResponse& resp) {
+            this->onHttpResponse(resp);
+        }
+    );
+    if (!httpStarted) {
+        return false;
+    }
+
+    bleln::ServerCallbacks cbs{};
+    cbs.onPeerAuthorised = [this](const bleln::PeerInfo& peer) {
+        this->onPeerAuthorised(peer);
+    };
+    cbs.onMessage = [this](uint16_t connHandle, const uint8_t* data, size_t len) {
+        this->onBleMessage(connHandle, data, len);
+    };
+    cbs.onPeerDisconnected = [this](uint16_t connHandle, int /*reason*/, bool /*wasAuthorised*/) {
+        this->onPeerDisconnected(connHandle);
+    };
+
+    const bool bleStarted = transport_.start(
+        config_.serviceUuid,
+        bleln::UserMatchPolicy::SameUserOnly,
+        std::move(cbs),
+        config_.advName
+    );
+    if (!bleStarted) {
+        httpClient_.stop();
+        return false;
+    }
+
+    const uint32_t now      = nowMs();
+    lastOtherServerCheckMs_ = now;
+    stateEnteredMs_         = now;
+    wifiFailureReported_    = false;
+    state_.store(State::Active);
+    return true;
+}
+
+void ConnectivityServer::stop() {
+    if (state_.exchange(State::Stopped) == State::Stopped) {
+        return;
+    }
+
+    radio_.stopScan();
+    transport_.stop();
+    httpClient_.stop();
+
+    if (mutex_ != nullptr && xSemaphoreTake(mutex_, pdMS_TO_TICKS(500)) == pdTRUE) {
+        peers_.clear();
+        localResponses_.clear();
+        scanFinished_              = false;
+        higherPriorityServerFound_ = false;
+        xSemaphoreGive(mutex_);
+    }
+
+    wifiFailureReported_ = false;
+    events_              = ServerEvents{};
+}
+
+// ============================================================================
+// Publiczne API
+// ============================================================================
+
+uint16_t ConnectivityServer::requestLocalApiTalk(HttpMethod method,
+                                                 const std::string& endpoint,
+                                                 const std::string& picklock,
+                                                 const std::string& payload) {
+    const State cur = state_.load();
+    if (cur == State::Stopped || cur == State::DrainingForDemotion ||
+        mutex_ == nullptr || endpoint.empty()) {
+        return 0;
+    }
+
+    uint16_t reqId = 0;
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
+        reqId = nextLocalReqId_++;
+        if (nextLocalReqId_ == 0) {
+            nextLocalReqId_ = 1;
+        }
+        xSemaphoreGive(mutex_);
+    }
+    if (reqId == 0) {
+        return 0;
+    }
+
+    HttpApiRequest req{};
+    req.clientHandle = HttpApiRequest::LOCAL_HANDLE;
+    req.requestId    = reqId;
+    req.method       = method;
+    req.deviceId     = HttpApiClient::formatMacHex(identity_.getSelfCertificate().mac);
+    req.picklock     = picklock;
+    req.endpoint     = endpoint;
+    req.payload      = payload;
+
+    if (!httpClient_.enqueueRequest(req)) {
+        return 0;
+    }
+    return reqId;
+}
+
+ConnectivityServer::State ConnectivityServer::getState() const {
+    return state_.load();
+}
+
+bool ConnectivityServer::isRunning() const {
+    return state_.load() != State::Stopped;
+}
+
+// ============================================================================
+// Pętla główna (jeden wątek)
+// ============================================================================
 
 void ConnectivityServer::loop() {
-    if(state==ServerModeState::Init){
-        Serial.println("Server mode - Init");
-        apiTalksRequestQueue= xQueueCreate(20, sizeof(APITalkRequest));
-        apiTalksResponseQueue= xQueueCreate(20, sizeof(APITalkResponse));
-        runAPITalksWorker= true;
-        xTaskCreatePinnedToCore(
-                [](void* arg){
-                    static_cast<ConnectivityServer*>(arg)->apiTalksWorker();
-                    vTaskDelete(nullptr);
-                },
-                "ATWrkr", 8192, this, 5, nullptr, 1);
-
-        blelnServer->setOnMessageReceivedCallback([this](uint16_t cliH, const std::string &msg){
-            this->onMessageReceived(cliH, msg);
-        });
-        blelnServer->start( BLE_NAME, BLELN_HTTP_REQUESTER_UUID);
-
-        state= ServerModeState::Idle;
-
-
-    } else if(state==ServerModeState::Idle){
-        if(wm->isConnected()) {
-            handleAPIResponse();
-
-            if (blelnServer->noClientsConnected() and
-                ((millis() - lastServerSearch) >= BLELN_SERVER_SEARCH_INTERVAL_MS)) {
-                lastServerSearch = millis();
-                blelnServer->startOtherServerSearch(5000, BLELN_HTTP_REQUESTER_UUID, [this](bool found) {
-                    if (found) {
-                        Serial.println("Server mode - Switching to client mode (cleanup)...");
-                        this->state = ServerModeState::OtherBLELNServerFound;
-                    }
-
-                    this->lastServerSearch = millis();
-                });
-            }
-        } else if (wm->hasFailed()) {
-            // TODO: Become client
-        } else if(!wm->isRunning()){
-            wm->startConnect(config->getTimezone(), config->getSsid(), config->getPsk());
-        }
-    } else if(state==ServerModeState::OtherBLELNServerFound){
-        handleAPIResponse();
-
-        if(uxQueueMessagesWaiting(apiTalksResponseQueue)==0 and uxQueueMessagesWaiting(apiTalksRequestQueue))
-            switchToClient();
+    const State curState = state_.load();
+    if (curState == State::Stopped) {
+        return;
     }
-}
 
-void ConnectivityServer::finish() {
-    runAPITalksWorker= false;
-    blelnServer->stop();
-}
+    const uint32_t now = nowMs();
 
-void ConnectivityServer::switchToClient() {
-    Serial.println("Server mode - switch to client mode");
-    finish();
-    state= ServerModeState::Init;
-    rmc(Connectivity::ConnectivityMode::ClientMode);
-}
+    deliverLocalResponses();
+    if (state_.load() == State::Stopped) {
+        return;
+    }
 
-
-void ConnectivityServer::onMessageReceived(uint16_t cliH, const std::string &msg) {
-    StringList parts= splitCsvRespectingQuotes(msg);
-    /**
-     * API talk request
-     * $ATRQ,id,api_point,method,data
-     *  * id - request id, passed to response, client defined, not zero!
-     *  * api_point - api function url without server address eg. light/get.php
-     *  * method - P for POST, G for GET
-     *  * data - data string attached to API request
-     */
-    if(parts[0]=="$ATRQ"){
-        if(parts.size() < 7) {
-            return;
-        }
-
-        uint16_t id= strtol(parts[1].c_str(), nullptr, 10);
-        if(id!=0) {
-            char method = parts[3].c_str()[0];
-
-            if (method == 'P' or method == 'G') {
-                if(parts[5][0]=='\"'){
-                    parts[5].erase(0, 1);
-                    parts[5].pop_back();
-                }
-                appendToAPITalksRequestQueue(cliH, id, parts[2], parts[3].c_str()[0], parts[4], parts[5], parts[6]);
+    if (wifiManager_.hasFailed()) {
+        if (!wifiFailureReported_) {
+            wifiFailureReported_ = true;
+            radio_.stopAdvertising();
+            if (events_.onWifiUnavailable) {
+                events_.onWifiUnavailable();
             }
         }
-    } else if(parts[0]=="$NTP"){
-        auto nows= static_cast<uint32_t>(time(nullptr));
-        char buf[22];
-        sprintf(buf, "$NTP,%d", nows);
-        blelnServer->sendEncrypted(cliH, buf);
-    } else if(parts[0]=="$UPD"){
-        uint32_t fwId= strtoul(parts[1].c_str(), nullptr, 10);
-        uint16_t sector= strtol(parts[2].c_str(), nullptr, 10);
-        uint16_t page= strtol(parts[3].c_str(), nullptr, 10);
+        return;
     }
-}
 
-
-void ConnectivityServer::handleAPIResponse() {
-    APITalkResponse pkt{};
-    if (xQueueReceive(apiTalksResponseQueue, &pkt, 0) == pdTRUE) {
-        if(pkt.h!=UINT16_MAX) {
-            Serial.println("Sending response");
-            char msgBuf[201];
-
-
-            snprintf(msgBuf, 200, "$ATRS,%d,%d,%d,\"%s\"", pkt.id, pkt.errc, pkt.respCode, pkt.data);
-
-            bool r = blelnServer->sendEncrypted(pkt.h, msgBuf);
-            Serial.print("Send result: ");
-            Serial.println(std::to_string(r).c_str());
-        } else {
-            if(oar)
-                oar(pkt.id,pkt.errc,pkt.respCode,pkt.data);
+    if (curState == State::Active) {
+        if (config_.allowDemotion &&
+            wifiManager_.isConnected() &&
+            !transport_.hasConnectedPeers() &&
+            httpClient_.getPendingCount() == 0 &&
+            (now - lastOtherServerCheckMs_) >= config_.otherServerCheckIntervalMs) {
+            startOtherServerScan(now);
         }
-        free(pkt.data);
+        return;
     }
-}
 
-void ConnectivityServer::appendToAPITalksResponseQueue(uint16_t h, uint16_t id, uint8_t errc, uint16_t respCode,
-                                                       const String& data) {
-    if(apiTalksResponseQueue!= nullptr) {
-        auto *dataHeapBuf = (char *) malloc(data.length() + 1);
-        if (!dataHeapBuf) return;
+    if (curState == State::ScanningOtherServer) {
+        bool done = false;
+        bool higherFound = false;
 
-        strcpy(dataHeapBuf, data.c_str());
-
-        APITalkResponse pkt{h, id, errc, respCode, dataHeapBuf};
-        if (xQueueSend(apiTalksResponseQueue, &pkt, 1000) != pdPASS) {
-            free(dataHeapBuf);
-        } else {
-            Serial.println("Pushed response");
-        }
-    }
-}
-
-void ConnectivityServer::appendToAPITalksRequestQueue(uint16_t h, uint16_t id, const std::string &apiPoint,
-                                                      char method, const std::string &mac, const std::string &picklock,
-                                                      const std::string &data) {
-    if(apiTalksRequestQueue!= nullptr) {
-        auto *apiPointHeapBuf = (char *) malloc(apiPoint.size() + 1);
-        auto *dataHeapBuf = (char *) malloc(data.size() + 1);
-        auto *macHeapBuf = (char *) malloc(mac.size()+1);
-        auto *picklockHeapBuf = (char *) malloc(picklock.size()+1);
-
-        if (!apiPointHeapBuf or !dataHeapBuf or !macHeapBuf or !picklockHeapBuf) {
-            if (apiPointHeapBuf) free(apiPointHeapBuf);
-            if (dataHeapBuf) free(dataHeapBuf);
-            if (macHeapBuf) free(macHeapBuf);
-            if (picklockHeapBuf) free(picklockHeapBuf);
-            return;
-        }
-
-        strcpy(apiPointHeapBuf, apiPoint.c_str());
-        strcpy(dataHeapBuf, data.c_str());
-        strcpy(picklockHeapBuf, picklock.c_str());
-        strcpy(macHeapBuf, mac.c_str());
-
-        APITalkRequest pkt{h, id, method, macHeapBuf, picklockHeapBuf, apiPointHeapBuf, dataHeapBuf};
-        if (xQueueSend(apiTalksRequestQueue, &pkt, 0) != pdPASS) {
-            free(apiPointHeapBuf);
-            free(dataHeapBuf);
-            free(macHeapBuf);
-            free(picklockHeapBuf);
-        }
-    }
-}
-
-void ConnectivityServer::apiTalksWorker() {
-    // TODO: Handle updates
-
-
-    while(runAPITalksWorker){
-        APITalkRequest pkt{};
-        if ((apiTalksRequestQueue!= nullptr) and
-            (xQueueReceive(apiTalksRequestQueue, &pkt, pdMS_TO_TICKS(10)) == pdTRUE)) {
-            Serial.println("New request received");
-
-            std::unique_ptr<WiFiClientSecure> client(new WiFiClientSecure);
-            client->setCACertBundle(rootca_crt_bundle_start);
-
-            HTTPClient https;
-
-            // Create request
-            unsigned int httpReqLen = api_url.size() + strlen(pkt.apiPoint);
-            if (pkt.method == 'G')
-                httpReqLen += strlen(pkt.data);
-
-            std::string httpReq;
-            httpReq.reserve(httpReqLen + 20);
-            httpReq.append(api_url).append(pkt.apiPoint);
-            if (pkt.method == 'G') {
-                httpReq.push_back('?');
-                httpReq.append(pkt.data);
+        if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
+            done        = scanFinished_;
+            higherFound = higherPriorityServerFound_;
+            if (done) {
+                scanFinished_              = false;
+                higherPriorityServerFound_ = false;
             }
+            xSemaphoreGive(mutex_);
+        }
 
-            Serial.println(httpReq.c_str());
-            Serial.println(pkt.data);
+        if (!done && (now - stateEnteredMs_) >= (config_.otherServerScanDurationMs + 2000u)) {
+            radio_.stopScan();
+            done = true;
+            higherFound = false;
+        }
 
-            if (https.begin(*client, httpReq.c_str())) {  // HTTPS
-                https.addHeader("x-device-id", pkt.mac);
-                https.addHeader("x-device-picklock", pkt.picklock);
-                https.addHeader("Content-Type", "application/json");
-
-                int httpCode = 0;
-
-                if (pkt.method == 'P') {
-                    httpCode = https.POST(pkt.data);
-                } else if (pkt.method == 'G') {
-                    httpCode = https.GET();
-                }
-
-                // httpCode will be negative on error
-                if (httpCode > 0) {
-                    // HTTP header has been send and Server response header has been handled
-                    appendToAPITalksResponseQueue(pkt.h, pkt.id, 0, httpCode, https.getString());
-                } else {
-                    appendToAPITalksResponseQueue(pkt.h, pkt.id, 3, httpCode, https.getString());
-                    Serial.printf("[HTTPS] POST... failed, error: %s\n", HTTPClient::errorToString(httpCode).c_str());
-                }
+        if (done) {
+            lastOtherServerCheckMs_ = now;
+            if (higherFound) {
+                radio_.stopAdvertising();
+                stateEnteredMs_ = now;
+                state_.store(State::DrainingForDemotion);
             } else {
-                appendToAPITalksResponseQueue(pkt.h, pkt.id, 2, 0, "");
-                Serial.println("Error https begin");
+                state_.store(State::Active);
             }
-
-            https.end();
-            client->stop();
-
-            free(pkt.apiPoint);
-            free(pkt.data);
-            free(pkt.mac);
-            free(pkt.picklock);
         }
+        return;
+    }
 
-        if(uxQueueMessagesWaiting(apiTalksRequestQueue)>0){
-            vTaskDelay(pdMS_TO_TICKS(1));
-        } else {
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
+    if (curState == State::DrainingForDemotion) {
+        const bool queuesEmpty = (httpClient_.getPendingCount() == 0);
+        const bool noClients   = !transport_.hasConnectedPeers();
+        const bool timedOut    = (now - stateEnteredMs_) >= config_.drainTimeoutMs;
 
-        if((millis() - lastWaterMarkPrint) >= 10000) {
-            UBaseType_t freeWords = uxTaskGetStackHighWaterMark(nullptr);
-            Serial.printf("ATWrkr Stack: %u | Free Heap: %u | Max Block: %u\n\r",
-                          freeWords, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
-            lastWaterMarkPrint= millis();
+        if ((queuesEmpty && noClients) || timedOut) {
+            if (events_.onDemotionRequested) {
+                events_.onDemotionRequested();
+            }
         }
     }
 }
 
-void ConnectivityServer::requestApiTalk(char method, const char *mac, const char *picklock, const std::string &point, const std::string &data) {
-    appendToAPITalksRequestQueue(UINT16_MAX, UINT16_MAX, point, method, mac, picklock, data);
+// ============================================================================
+// Callbacki z wątków BLELN_Srv i HttpApi
+// ============================================================================
+
+void ConnectivityServer::onPeerAuthorised(const bleln::PeerInfo& peer) {
+    if (mutex_ == nullptr) {
+        return;
+    }
+    PeerRecord rec{};
+    rec.macHex     = HttpApiClient::formatMacHex(peer.cert.mac);
+    rec.deviceType = peer.cert.deviceType;
+    rec.userId     = peer.cert.userId;
+
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
+        peers_[peer.connHandle] = std::move(rec);
+        xSemaphoreGive(mutex_);
+    }
 }
+
+void ConnectivityServer::onPeerDisconnected(uint16_t connHandle) {
+    if (mutex_ == nullptr) {
+        return;
+    }
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
+        peers_.erase(connHandle);
+        xSemaphoreGive(mutex_);
+    }
+}
+
+void ConnectivityServer::onBleMessage(uint16_t connHandle, const uint8_t* data, size_t len) {
+    if (state_.load() == State::Stopped) {
+        return;
+    }
+
+    MsgType type = MsgType::Unknown;
+    if (!ConnectivityProtocol::peekType(data, len, type)) {
+        return;
+    }
+
+    switch (type) {
+        case MsgType::ApiRequest:
+            handleApiRequestPacket(connHandle, data, len);
+            break;
+
+        case MsgType::NtpRequest:
+            if (ConnectivityProtocol::decodeNtpRequest(data, len)) {
+                handleNtpRequestPacket(connHandle);
+            }
+            break;
+
+        case MsgType::OtaChunkRequest:
+            handleOtaRequestPacket(connHandle, data, len);
+            break;
+
+        default:
+            break;
+    }
+}
+
+void ConnectivityServer::handleApiRequestPacket(uint16_t connHandle, const uint8_t* data, size_t len) {
+    ApiRequestMsg msg{};
+    if (!ConnectivityProtocol::decodeApiRequest(data, len, msg)) {
+        return;
+    }
+
+    std::string verifiedMacHex;
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
+        const auto it = peers_.find(connHandle);
+        if (it != peers_.end()) {
+            verifiedMacHex = it->second.macHex;
+        }
+        xSemaphoreGive(mutex_);
+    }
+
+    if (verifiedMacHex.empty()) {
+        sendBleApiError(connHandle, msg.requestId, ApiError::InvalidRequest);
+        return;
+    }
+
+    if (!wifiManager_.isWifiLinkUp()) {
+        sendBleApiError(connHandle, msg.requestId, ApiError::NoWifi);
+        return;
+    }
+
+    HttpApiRequest httpReq{};
+    httpReq.clientHandle = connHandle;
+    httpReq.requestId    = msg.requestId;
+    httpReq.method       = msg.method;
+    httpReq.deviceId     = std::move(verifiedMacHex);
+    httpReq.picklock     = std::move(msg.picklock);
+    httpReq.endpoint     = std::move(msg.endpoint);
+    httpReq.payload      = std::move(msg.payload);
+
+    if (!httpClient_.enqueueRequest(httpReq)) {
+        sendBleApiError(connHandle, msg.requestId, ApiError::QueueFull);
+    }
+}
+
+void ConnectivityServer::handleNtpRequestPacket(uint16_t connHandle) {
+    NtpResponseMsg ntp{};
+    uint64_t unixSec = 0;
+    ntp.synced      = wifiManager_.getUnixTime(unixSec);
+    ntp.unixTimeSec = ntp.synced ? unixSec : 0;
+
+    std::vector<uint8_t> wire;
+    if (ConnectivityProtocol::encodeNtpResponse(ntp, wire)) {
+        transport_.sendData(connHandle, wire.data(), wire.size());
+    }
+}
+
+void ConnectivityServer::handleOtaRequestPacket(uint16_t connHandle, const uint8_t* data, size_t len) {
+    OtaChunkRequestMsg req{};
+    if (!ConnectivityProtocol::decodeOtaChunkRequest(data, len, req)) {
+        return;
+    }
+
+    OtaChunkResponseMsg resp{};
+    resp.fwId   = req.fwId;
+    resp.sector = req.sector;
+    resp.page   = req.page;
+
+    if (events_.onOtaChunkRequest) {
+        resp = events_.onOtaChunkRequest(req);
+    } else {
+        resp.status = OtaStatus::NotFound;
+    }
+
+    std::vector<uint8_t> wire;
+    if (ConnectivityProtocol::encodeOtaChunkResponse(resp, wire)) {
+        transport_.sendData(connHandle, wire.data(), wire.size());
+    }
+}
+
+void ConnectivityServer::onHttpResponse(const HttpApiResponse& resp) {
+    if (state_.load() == State::Stopped) {
+        return;
+    }
+
+    if (resp.clientHandle == HttpApiRequest::LOCAL_HANDLE) {
+        if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
+            localResponses_.push_back(resp);
+            xSemaphoreGive(mutex_);
+        }
+        return;
+    }
+
+    ApiResponseMsg msg{};
+    msg.requestId  = resp.requestId;
+    msg.error      = resp.error;
+    msg.httpStatus = resp.httpStatus;
+    msg.body       = resp.body;
+
+    std::vector<uint8_t> wire;
+    if (ConnectivityProtocol::encodeApiResponse(msg, wire)) {
+        transport_.sendData(resp.clientHandle, wire.data(), wire.size());
+    }
+}
+
+void ConnectivityServer::sendBleApiError(uint16_t connHandle, uint16_t requestId, ApiError err) {
+    ApiResponseMsg msg{};
+    msg.requestId  = requestId;
+    msg.error      = err;
+    msg.httpStatus = 0;
+
+    std::vector<uint8_t> wire;
+    if (ConnectivityProtocol::encodeApiResponse(msg, wire)) {
+        transport_.sendData(connHandle, wire.data(), wire.size());
+    }
+}
+
+void ConnectivityServer::deliverLocalResponses() {
+    std::deque<HttpApiResponse> ready;
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
+        ready.swap(localResponses_);
+        xSemaphoreGive(mutex_);
+    }
+
+    if (!events_.onLocalApiResponse) {
+        return;
+    }
+
+    for (const auto& resp : ready) {
+        events_.onLocalApiResponse(resp.requestId, resp.error, resp.httpStatus, resp.body);
+        if (state_.load() == State::Stopped) {
+            return;
+        }
+    }
+}
+
+// ============================================================================
+// Elekcja innego serwera z deterministycznym tie-breakerem po MAC
+// ============================================================================
+
+void ConnectivityServer::startOtherServerScan(uint32_t now) {
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
+        scanFinished_              = false;
+        higherPriorityServerFound_ = false;
+        xSemaphoreGive(mutex_);
+    }
+
+    stateEnteredMs_ = now;
+    state_.store(State::ScanningOtherServer);
+
+    const bool started = radio_.startServiceScan(
+        config_.serviceUuid,
+        config_.otherServerScanDurationMs,
+        [this](const bleln::DiscoveredDevice& res) {
+            const bool higher = res.found && peerHasHigherPriority(res.address);
+            if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
+                scanFinished_              = true;
+                higherPriorityServerFound_ = higher;
+                xSemaphoreGive(mutex_);
+            }
+        },
+        false
+    );
+
+    if (!started) {
+        lastOtherServerCheckMs_ = now;
+        state_.store(State::Active);
+    }
+}
+
+bool ConnectivityServer::peerHasHigherPriority(const NimBLEAddress& otherAddr) const {
+    const std::string otherStr = otherAddr.toString();
+    const std::string ownStr   = radio_.getOwnAddress().toString();
+    return otherStr > ownStr;
+}
+
+uint32_t ConnectivityServer::nowMs() {
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
+}
+
+} // namespace connectivity

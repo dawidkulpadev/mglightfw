@@ -17,219 +17,632 @@
 
     Please feel free to contact me at any time by email <dawidkulpadev@gmail.com>
 */
-
 #include "ConnectivityClient.h"
 
+#include <ctime>
+#include <sys/time.h>
 #include <utility>
 
-ConnectivityClient::ConnectivityClient(DeviceConfig *deviceConfig, WiFiManager *wifiManager,
-                                       Connectivity::OnApiResponseCb onApiResponse,
-                                       Connectivity::RequestModeChangeCb requestModeChange) :
-        blelnClient(deviceConfig->getCertSign(),
-                    deviceConfig->getManuPubKey(),
-                    deviceConfig->getMyPrivateKey(),
-                    deviceConfig->getMyPublicKey(),
-                    deviceConfig->getUid()){
-    config= deviceConfig;
-    oar= std::move(onApiResponse);
-    rmc= std::move(requestModeChange);
-    state= State::Init;
-    connectedFor= ConnectedFor::None;
-    meApiTalkRequested= false;
-    wm= wifiManager;
-    meApiTalkMutex= xSemaphoreCreateMutex();
+#include <esp_timer.h>
+#if __has_include(<esp_random.h>)
+    #include <esp_random.h>
+#else
+    #include <esp_system.h>
+#endif
+
+#include "WiFiManager.h"
+
+namespace connectivity {
+
+// ============================================================================
+// Cykl życia
+// ============================================================================
+
+ConnectivityClient::ConnectivityClient(bleln::BLELNRadio& radio, const bleln::BLELNIdentity& identity)
+    : radio_(radio),
+      transport_(radio, identity) {
+    mutex_ = xSemaphoreCreateMutex();
 }
 
+ConnectivityClient::~ConnectivityClient() {
+    stop();
+    if (mutex_ != nullptr) {
+        vSemaphoreDelete(mutex_);
+        mutex_ = nullptr;
+    }
+}
+
+bool ConnectivityClient::start(const ClientConfig& config, ClientEvents events) {
+    if (state_ != State::Stopped) {
+        stop();
+    }
+
+    if (mutex_ == nullptr || config.serviceUuid.empty()) {
+        return false;
+    }
+
+    config_ = config;
+    events_ = std::move(events);
+
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(500)) == pdTRUE) {
+        asyncEvents_.clear();
+        forceTimeSync_ = false;
+        xSemaphoreGive(mutex_);
+    }
+
+    bleln::ClientCallbacks cbs{};
+    cbs.onAuthorised = [this](const bleln::PeerInfo& /*serverPeer*/) {
+        AsyncEvent ev{};
+        ev.type = AsyncEventType::Authorised;
+        pushAsyncEvent(std::move(ev));
+    };
+    cbs.onMessage = [this](const uint8_t* data, size_t len) {
+        AsyncEvent ev{};
+        ev.type = AsyncEventType::MessageRx;
+        ev.payload.assign(data, data + len);
+        pushAsyncEvent(std::move(ev));
+    };
+    cbs.onDisconnected = [this](int reason, bool wasAuthorised) {
+        AsyncEvent ev{};
+        ev.type = AsyncEventType::Disconnected;
+        ev.reason = reason;
+        ev.wasAuthorised = wasAuthorised;
+        pushAsyncEvent(std::move(ev));
+    };
+    cbs.onAuthFailed = [this](bleln::SessionFailReason reason) {
+        AsyncEvent ev{};
+        ev.type = AsyncEventType::AuthFailed;
+        ev.failReason = reason;
+        pushAsyncEvent(std::move(ev));
+    };
+
+    if (!transport_.start(bleln::UserMatchPolicy::SameUserOnly, std::move(cbs))) {
+        return false;
+    }
+
+    const uint32_t now = nowMs();
+    activeJob_         = ActiveJob::None;
+    activeApiReq_      = ApiRequestMsg{};
+    retryCount_        = 0;
+    responseHandled_   = false;
+    firstCheckDone_    = !config_.enablePeriodicServerCheck;
+
+    const uint32_t initialDelay = randomRangeMs(config_.initialCheckMinMs, config_.initialCheckMaxMs);
+    nextServerCheckMs_ = now + initialDelay;
+    nextTimeSyncMs_    = now + initialDelay + 2000u;
+
+    state_          = State::Idle;
+    stateEnteredMs_ = now;
+    return true;
+}
+
+void ConnectivityClient::stop() {
+    if (state_ == State::Stopped) {
+        return;
+    }
+
+    radio_.stopScan();
+    transport_.stop();
+
+    std::deque<ApiRequestMsg> cancelled;
+    if (mutex_ != nullptr && xSemaphoreTake(mutex_, pdMS_TO_TICKS(500)) == pdTRUE) {
+        cancelled.swap(apiQueue_);
+        asyncEvents_.clear();
+        forceTimeSync_ = false;
+        xSemaphoreGive(mutex_);
+    }
+
+    if (activeJob_ == ActiveJob::ApiTalk && activeApiReq_.requestId != 0 && !responseHandled_) {
+        cancelled.push_front(activeApiReq_);
+    }
+
+    const auto respCb = events_.onApiResponse;
+
+    state_           = State::Stopped;
+    activeJob_       = ActiveJob::None;
+    activeApiReq_    = ApiRequestMsg{};
+    retryCount_      = 0;
+    responseHandled_ = false;
+    events_          = ClientEvents{};
+
+    if (respCb) {
+        for (const auto& req : cancelled) {
+            respCb(req.requestId, ApiError::ServerUnavailable, 0, "");
+        }
+    }
+}
+
+// ============================================================================
+// Publiczne API
+// ============================================================================
+
+uint16_t ConnectivityClient::requestApiTalk(HttpMethod method,
+                                            const std::string& endpoint,
+                                            const std::string& picklock,
+                                            const std::string& payload) {
+    if (state_ == State::Stopped || mutex_ == nullptr || endpoint.empty()) {
+        return 0;
+    }
+
+    uint16_t assignedId = 0;
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (apiQueue_.size() < config_.maxQueuedRequests) {
+            assignedId = nextRequestId_++;
+            if (nextRequestId_ == 0) {
+                nextRequestId_ = 1;
+            }
+
+            ApiRequestMsg req{};
+            req.requestId = assignedId;
+            req.method    = method;
+            req.endpoint  = endpoint;
+            req.picklock  = picklock;
+            req.payload   = payload;
+
+            apiQueue_.push_back(std::move(req));
+        }
+        xSemaphoreGive(mutex_);
+    }
+    return assignedId;
+}
+
+void ConnectivityClient::requestTimeSync() {
+    if (mutex_ != nullptr && xSemaphoreTake(mutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
+        forceTimeSync_ = true;
+        xSemaphoreGive(mutex_);
+    }
+}
+
+ConnectivityClient::State ConnectivityClient::getState() const {
+    return state_;
+}
+
+bool ConnectivityClient::isRunning() const {
+    return state_ != State::Stopped;
+}
+
+bool ConnectivityClient::isTimeSynced() const {
+    return timeSynced_;
+}
+
+size_t ConnectivityClient::getPendingApiCount() const {
+    size_t cnt = (activeJob_ == ActiveJob::ApiTalk) ? 1 : 0;
+    if (mutex_ != nullptr && xSemaphoreTake(mutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
+        cnt += apiQueue_.size();
+        xSemaphoreGive(mutex_);
+    }
+    return cnt;
+}
+
+// ============================================================================
+// Główna pętla maszyny stanów (wywoływana z jednego wątku)
+// ============================================================================
 
 void ConnectivityClient::loop() {
-    if(state == State::Init){
-        Serial.println("Client mode - Init");
-        blelnClient.start(BLE_NAME, [this](const std::string& msg){
-            this->onServerResponse(msg);
-        });
-        lastTimeSync = (millis() - CLIENT_TIME_SYNC_INTERVAL) + 8000; // First time sync in 4 seconds
-        firstServerCheckMade= false;
-        uint32_t r= (esp_random() / (UINT32_MAX/5))+1;
-        Serial.printf("Client mode - First server check in %d seconds\r\n", r*1);
-        lastServerCheck = (millis() - CLIENT_SERVER_CHECK_INTERVAL) + 1000ul*r; // Instant server check + x seconds random
-        state = State::Idle;
-    } else if(state == State::Idle){
-        if(firstServerCheckMade and meApiTalkRequested){
-            if(xSemaphoreTake(meApiTalkMutex, pdMS_TO_TICKS(5))==pdTRUE) {
-                Serial.println("Client mode - Start API Talk");
-                state = State::ServerSearching;
-                blelnClient.startServerSearch(5000, BLELN_HTTP_REQUESTER_UUID,
-                                              [this](const NimBLEAdvertisedDevice *dev) {
-                                                  this->onServerSearchResult(dev);
-                                              });
-                connectedFor= ConnectedFor::APITalk;
-                meApiTalkRequested = false;
-                xSemaphoreGive(meApiTalkMutex);
-            }
-        } else if(firstServerCheckMade and ((millis() - lastTimeSync) >= (CLIENT_TIME_SYNC_INTERVAL)) ){
-            Serial.println("Client mode - Start time sync");
-            state = State::ServerSearching;
-            blelnClient.startServerSearch(5000, BLELN_HTTP_REQUESTER_UUID,
-                                          [this](const NimBLEAdvertisedDevice *dev) {
-                                              this->onServerSearchResult(dev);
-                                          });
-            connectedFor= ConnectedFor::TimeSync;
-            lastTimeSync = (millis() - CLIENT_TIME_SYNC_INTERVAL) + 8000ul;
-        } else if((millis() - lastServerCheck) >= CLIENT_SERVER_CHECK_INTERVAL){
-            Serial.println("Client mode - Start server check");
-            state= State::ServerChecking;
-            blelnClient.startServerSearch(5000, BLELN_HTTP_REQUESTER_UUID,
-                                          [this](const NimBLEAdvertisedDevice* dev){
-                                              this->onServerSearchResult(dev);
-                                          });
-            firstServerCheckMade= true;
-            lastServerCheck= millis();
-        }
-    } else if(state == State::ServerConnecting) {
+    if (state_ == State::Stopped) {
+        return;
+    }
 
-    } else if(state == State::ServerConnected){
-        if(connectedFor == ConnectedFor::APITalk){
-            char buf[128];
-            if(xSemaphoreTake(meApiTalkMutex, pdMS_TO_TICKS(50))==pdTRUE){
-                sprintf(buf, "$ATRQ,1,%s,%c,%s,%s,%s",meApiTalkPoint.c_str(),meApiTalkMethod,meApiTalkMAC.c_str(),meApiTalkPicklock.c_str(),meApiTalkData.c_str());
-                xSemaphoreGive(meApiTalkMutex);
+    const uint32_t now = nowMs();
 
-                blelnClient.sendEncrypted(buf);
-                state=State::WaitingForHTTPResponse;
-            }
-        } else if(connectedFor == ConnectedFor::TimeSync){
-            blelnClient.sendEncrypted("$NTP");
-            state=State::WaitingForHTTPResponse;
-        }
+    processAsyncEvents(now);
+    if (state_ == State::Stopped) {
+        return;
+    }
 
-        // TODO: Add max semaphore take tries
-    } else if(state == State::WaitingForHTTPResponse){
-        // TODO: Add timeout
-    } else if(state == State::HTTPResponseReceived){
-        blelnClient.disconnect();
-        state= State::Idle;
-    } else if(state == State::ServerConnectFailed){
-        // TODO: Handle BLELN server connect failed - possibly server had max clients
-    } else if(state == State::ServerNotFound){
-        // Start WiFi check
-        Serial.println("Client mode - No server, checking WiFi...");
-        state=State::WiFiChecking;
-        wm->startConnect(config->getTimezone(), config->getSsid(), config->getPsk());
-    } else if(state == State::WiFiChecking){
-        if(wm->isConnected()){
-            state= State::WiFiConnected;
-        } else if(wm->hasFailed()){
-            state= State::WiFiConnectFailed;
-        }
-    } else if(state == State::WiFiConnected){
-        Serial.println("[D] Client mode - WiFi connected. Switching to server");
-        switchToServer();
-    } else if(state == State::WiFiConnectFailed){
-        state= State::Idle;
+    tickTimeouts(now);
+    if (state_ == State::Stopped) {
+        return;
+    }
+
+    if (state_ == State::Idle) {
+        tickIdle(now);
     }
 }
 
-
-void ConnectivityClient::onServerResponse(const std::string &msg) {
-    StringList parts= splitCsvRespectingQuotes(msg);
-    if(parts[0]=="$ATRS" and parts.size()==5){
-        int rid= strtol(parts[1].c_str(), nullptr, 10);
-        int errc= strtol(parts[2].c_str(), nullptr, 10);
-        int httpCode= strtol(parts[3].c_str(), nullptr, 10);
-        if(rid!=0){
-            if(oar)
-                oar(rid, errc, httpCode, parts[4]);
-        }
-
-        if(state == State::WaitingForHTTPResponse){
-            state= State::HTTPResponseReceived;
-        }
-    } else if(parts[0]=="$HDSH" and parts.size()==2 and parts[1]=="OK"){
-        if(state == State::ServerConnecting)
-            state= State::ServerConnected;
-        else{
-            // TODO: Why HDSH received?? Error?
-        }
-    } else if(parts[0]=="$NTP" and parts.size()==2){
-        long nows= strtol(parts[1].c_str(), nullptr, 10);
-        setenv("TZ", config->getTimezone().c_str(), 1);
-        tzset();
-
-        struct timeval tv{};
-        tv.tv_sec = nows;
-        tv.tv_usec = 0;
-        settimeofday(&tv, nullptr);
-
-        struct tm timeinfo{};
-        getLocalTime(&timeinfo);
-        Serial.print(F("Client mode: Time synced - "));
-        Serial.println(asctime(&timeinfo));
-
-        if(state == State::WaitingForHTTPResponse){
-            state= State::HTTPResponseReceived;
-        }
-
-        lastTimeSync= millis();
+void ConnectivityClient::pushAsyncEvent(AsyncEvent&& ev) {
+    if (mutex_ == nullptr) {
+        return;
+    }
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
+        asyncEvents_.push_back(std::move(ev));
+        xSemaphoreGive(mutex_);
     }
 }
 
+void ConnectivityClient::processAsyncEvents(uint32_t now) {
+    std::deque<AsyncEvent> localEvents;
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
+        localEvents.swap(asyncEvents_);
+        xSemaphoreGive(mutex_);
+    }
 
-void ConnectivityClient::onServerSearchResult(const NimBLEAdvertisedDevice* dev) {
-    Serial.println("Client mode - onServerSearchResult");
-    if (dev!= nullptr) {
-        if(state == State::ServerSearching) {
-            Serial.println("Client mode - BLELN server found. Connecting...");
-            blelnClient.beginConnect(dev, [](bool success, int errc) {
-                if (!success) {
-                    Serial.print("BLELN server connect error: ");
-                    Serial.println(errc);
-                    if (errc == BLE_REASON_MAX_CLIENTS) {
-                        // TODO: If failed due to max clients connected - retry
-                    }
-                    Serial.print("Failed connecting, reason: ");
-                    Serial.println(errc);
+    for (const auto& ev : localEvents) {
+        if (state_ == State::Stopped) {
+            return;
+        }
+
+        switch (ev.type) {
+            case AsyncEventType::ScanDone:
+                handleScanDone(ev.scanResult, now);
+                break;
+
+            case AsyncEventType::Authorised:
+                handleAuthorised(now);
+                break;
+
+            case AsyncEventType::MessageRx:
+                handleMessageRx(ev.payload, now);
+                break;
+
+            case AsyncEventType::Disconnected:
+                handleDisconnected(ev.reason, ev.wasAuthorised, now);
+                break;
+
+            case AsyncEventType::AuthFailed:
+                handleAuthFailed(ev.failReason, now);
+                break;
+        }
+    }
+}
+
+// ============================================================================
+// Obsługa zdarzeń asynchronicznych w kontekście loop()
+// ============================================================================
+
+void ConnectivityClient::handleScanDone(const bleln::DiscoveredDevice& res, uint32_t now) {
+    if (state_ != State::Scanning) {
+        return;
+    }
+
+    if (!res.found) {
+        if (activeJob_ == ActiveJob::ServerCheck) {
+            firstCheckDone_    = true;
+            nextServerCheckMs_ = now + config_.serverCheckIntervalMs;
+            activeJob_         = ActiveJob::None;
+            state_             = State::Idle;
+            stateEnteredMs_    = now;
+
+            if (events_.onServerUnavailable) {
+                events_.onServerUnavailable();
+            }
+            return;
+        }
+
+        finishActiveJobWithError(ApiError::ServerUnavailable, now);
+        if (events_.onServerUnavailable) {
+            events_.onServerUnavailable();
+        }
+        return;
+    }
+
+    if (activeJob_ == ActiveJob::ServerCheck) {
+        firstCheckDone_    = true;
+        nextServerCheckMs_ = now + config_.serverCheckIntervalMs;
+        activeJob_         = ActiveJob::None;
+        state_             = State::Idle;
+        stateEnteredMs_    = now;
+        return;
+    }
+
+    if (!transport_.connect(res.address, config_.serviceUuid)) {
+        scheduleRetryOrFail(ApiError::ServerUnavailable, now);
+        return;
+    }
+
+    state_          = State::Connecting;
+    stateEnteredMs_ = now;
+}
+
+void ConnectivityClient::handleAuthorised(uint32_t now) {
+    if (state_ != State::Connecting) {
+        return;
+    }
+
+    std::vector<uint8_t> packet;
+    bool encoded = false;
+
+    if (activeJob_ == ActiveJob::ApiTalk) {
+        encoded = ConnectivityProtocol::encodeApiRequest(activeApiReq_, packet);
+    } else if (activeJob_ == ActiveJob::TimeSync) {
+        encoded = ConnectivityProtocol::encodeNtpRequest(packet);
+    }
+
+    if (!encoded || !transport_.sendData(packet.data(), packet.size())) {
+        finishActiveJobWithError(ApiError::InvalidRequest, now);
+        beginDisconnect(now);
+        return;
+    }
+
+    state_          = State::WaitingResponse;
+    stateEnteredMs_ = now;
+}
+
+void ConnectivityClient::handleMessageRx(const std::vector<uint8_t>& data, uint32_t now) {
+    if (state_ != State::WaitingResponse) {
+        return;
+    }
+
+    MsgType msgType = MsgType::Unknown;
+    if (!ConnectivityProtocol::peekType(data.data(), data.size(), msgType)) {
+        return;
+    }
+
+    if (activeJob_ == ActiveJob::ApiTalk && msgType == MsgType::ApiResponse) {
+        ApiResponseMsg resp{};
+        if (!ConnectivityProtocol::decodeApiResponse(data.data(), data.size(), resp)) {
+            return;
+        }
+        if (resp.requestId != activeApiReq_.requestId) {
+            return;
+        }
+
+        responseHandled_ = true;
+        const auto cb    = events_.onApiResponse;
+        finishActiveJobSuccess(now);
+        beginDisconnect(now);
+
+        if (cb) {
+            cb(resp.requestId, resp.error, resp.httpStatus, resp.body);
+        }
+        return;
+    }
+
+    if (activeJob_ == ActiveJob::TimeSync && msgType == MsgType::NtpResponse) {
+        NtpResponseMsg ntp{};
+        if (!ConnectivityProtocol::decodeNtpResponse(data.data(), data.size(), ntp)) {
+            return;
+        }
+
+        responseHandled_ = true;
+        if (ntp.synced && ntp.unixTimeSec >= static_cast<uint64_t>(WiFiManager::MIN_VALID_UNIX_SEC)) {
+            applySyncedTime(ntp.unixTimeSec, now);
+        } else {
+            nextTimeSyncMs_ = now + config_.timeSyncRetryMs;
+        }
+
+        finishActiveJobSuccess(now);
+        beginDisconnect(now);
+    }
+}
+
+void ConnectivityClient::handleDisconnected(int /*reason*/, bool /*wasAuthorised*/, uint32_t now) {
+    if (state_ == State::Disconnecting) {
+        state_          = State::Idle;
+        stateEnteredMs_ = now;
+        return;
+    }
+
+    if (state_ == State::Connecting) {
+        scheduleRetryOrFail(ApiError::ServerUnavailable, now);
+        return;
+    }
+
+    if (state_ == State::WaitingResponse) {
+        if (responseHandled_) {
+            state_          = State::Idle;
+            stateEnteredMs_ = now;
+        } else {
+            scheduleRetryOrFail(ApiError::Timeout, now);
+        }
+    }
+}
+
+void ConnectivityClient::handleAuthFailed(bleln::SessionFailReason /*reason*/, uint32_t now) {
+    if (state_ == State::Connecting || state_ == State::WaitingResponse) {
+        finishActiveJobWithError(ApiError::ServerUnavailable, now);
+        beginDisconnect(now);
+    }
+}
+
+// ============================================================================
+// Harmonogram w Idle i obsługa timeoutów
+// ============================================================================
+
+void ConnectivityClient::tickIdle(uint32_t now) {
+    if (config_.enablePeriodicServerCheck && !firstCheckDone_) {
+        if (static_cast<int32_t>(now - nextServerCheckMs_) >= 0) {
+            beginScan(ActiveJob::ServerCheck, now);
+        }
+        return;
+    }
+
+    bool hasApiJob = false;
+    bool needForceTimeSync = false;
+
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (!apiQueue_.empty()) {
+            activeApiReq_ = std::move(apiQueue_.front());
+            apiQueue_.pop_front();
+            hasApiJob = true;
+        }
+        needForceTimeSync = forceTimeSync_;
+        if (!hasApiJob && needForceTimeSync) {
+            forceTimeSync_ = false;
+        }
+        xSemaphoreGive(mutex_);
+    }
+
+    if (hasApiJob) {
+        retryCount_      = 0;
+        responseHandled_ = false;
+        if (!beginScan(ActiveJob::ApiTalk, now)) {
+            finishActiveJobWithError(ApiError::ServerUnavailable, now);
+        }
+        return;
+    }
+
+    if (needForceTimeSync || static_cast<int32_t>(now - nextTimeSyncMs_) >= 0) {
+        retryCount_      = 0;
+        responseHandled_ = false;
+        if (!beginScan(ActiveJob::TimeSync, now)) {
+            nextTimeSyncMs_ = now + config_.timeSyncRetryMs;
+        }
+        return;
+    }
+
+    if (config_.enablePeriodicServerCheck &&
+        static_cast<int32_t>(now - nextServerCheckMs_) >= 0) {
+        beginScan(ActiveJob::ServerCheck, now);
+    }
+}
+
+void ConnectivityClient::tickTimeouts(uint32_t now) {
+    const uint32_t elapsed = static_cast<uint32_t>(now - stateEnteredMs_);
+
+    switch (state_) {
+        case State::Scanning:
+            if (elapsed >= (config_.scanDurationMs + 2000u)) {
+                radio_.stopScan();
+                bleln::DiscoveredDevice empty{};
+                handleScanDone(empty, now);
+            }
+            break;
+
+        case State::Connecting:
+            if (elapsed >= config_.connectTimeoutMs) {
+                transport_.disconnect();
+                scheduleRetryOrFail(ApiError::Timeout, now);
+            }
+            break;
+
+        case State::WaitingResponse:
+            if (elapsed >= config_.responseTimeoutMs) {
+                finishActiveJobWithError(ApiError::Timeout, now);
+                beginDisconnect(now);
+            }
+            break;
+
+        case State::RetryBackoff:
+            if (elapsed >= config_.retryBackoffMs) {
+                if (!beginScan(activeJob_, now)) {
+                    finishActiveJobWithError(ApiError::ServerUnavailable, now);
                 }
-            });
-            state = State::ServerConnecting;
-        } else if(state == State::ServerChecking){
-            Serial.println("Client mode - BLELN server found. Continuing as client");
-            state= State::Idle;
-        }
+            }
+            break;
+
+        case State::Disconnecting:
+            if (elapsed >= config_.disconnectTimeoutMs ||
+                transport_.getState() == bleln::ClientState::Idle) {
+                state_          = State::Idle;
+                stateEnteredMs_ = now;
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+// ============================================================================
+// Metody pomocnicze
+// ============================================================================
+
+bool ConnectivityClient::beginScan(ActiveJob job, uint32_t now) {
+    activeJob_ = job;
+
+    const bool stopOnFirst = (job == ActiveJob::ServerCheck);
+
+    const bool started = radio_.startServiceScan(
+        config_.serviceUuid,
+        config_.scanDurationMs,
+        [this](const bleln::DiscoveredDevice& res) {
+            AsyncEvent ev{};
+            ev.type = AsyncEventType::ScanDone;
+            ev.scanResult = res;
+            pushAsyncEvent(std::move(ev));
+        },
+        stopOnFirst
+    );
+
+    if (!started) {
+        activeJob_ = ActiveJob::None;
+        return false;
+    }
+
+    state_          = State::Scanning;
+    stateEnteredMs_ = now;
+    return true;
+}
+
+void ConnectivityClient::beginDisconnect(uint32_t now) {
+    if (transport_.isConnected() || transport_.getState() == bleln::ClientState::Connecting) {
+        transport_.disconnect();
+        state_          = State::Disconnecting;
+        stateEnteredMs_ = now;
     } else {
-        if(state == State::ServerChecking) {
-            Serial.println("Client mode - BLELN server not found");
-            state = State::ServerNotFound;
-        } else if(state == State::ServerSearching){
-            Serial.println("Client mode - BLELN server not found. API talk failed.");
-            state = State::Idle;
-        }
+        state_          = State::Idle;
+        stateEnteredMs_ = now;
     }
 }
 
-void ConnectivityClient::finish() {
-    if(xSemaphoreTake(meApiTalkMutex, pdMS_TO_TICKS(100))==pdTRUE) {
-        meApiTalkRequested= false;
-        xSemaphoreGive(meApiTalkMutex);
+void ConnectivityClient::scheduleRetryOrFail(ApiError err, uint32_t now) {
+    if (retryCount_ < config_.maxConnectRetries &&
+        (activeJob_ == ActiveJob::ApiTalk || activeJob_ == ActiveJob::TimeSync)) {
+        ++retryCount_;
+        state_          = State::RetryBackoff;
+        stateEnteredMs_ = now;
+        return;
     }
-    blelnClient.stop();
-    state= State::Init;
-    Serial.println("[D] Client mode - Exited!");
+    finishActiveJobWithError(err, now);
 }
 
-void ConnectivityClient::switchToServer() {
-    finish();
-    rmc(Connectivity::ConnectivityMode::ServerMode);
-}
+void ConnectivityClient::finishActiveJobWithError(ApiError err, uint32_t now) {
+    const ActiveJob finishedJob = activeJob_;
+    const uint16_t  reqId       = activeApiReq_.requestId;
+    const bool      hadResponse = responseHandled_;
 
+    activeJob_       = ActiveJob::None;
+    activeApiReq_    = ApiRequestMsg{};
+    retryCount_      = 0;
+    responseHandled_ = false;
 
-void ConnectivityClient::startAPITalk(const std::string& apiPoint, char method, const std::string &mac, const std::string &picklock, const std::string& data) {
-    if(xSemaphoreTake(meApiTalkMutex, pdMS_TO_TICKS(100))==pdTRUE) {
-        meApiTalkPoint = apiPoint;
-        meApiTalkMethod = method;
-        meApiTalkMAC= mac;
-        meApiTalkPicklock= picklock;
-        meApiTalkData = data;
-        meApiTalkRequested = true;
-        xSemaphoreGive(meApiTalkMutex);
+    if (finishedJob == ActiveJob::TimeSync) {
+        nextTimeSyncMs_ = now + config_.timeSyncRetryMs;
+    }
+
+    state_          = State::Idle;
+    stateEnteredMs_ = now;
+
+    if (finishedJob == ActiveJob::ApiTalk && reqId != 0 && !hadResponse && events_.onApiResponse) {
+        events_.onApiResponse(reqId, err, 0, "");
     }
 }
+
+void ConnectivityClient::finishActiveJobSuccess(uint32_t now) {
+    activeJob_       = ActiveJob::None;
+    activeApiReq_    = ApiRequestMsg{};
+    retryCount_      = 0;
+    nextServerCheckMs_ = now + config_.serverCheckIntervalMs;
+}
+
+void ConnectivityClient::applySyncedTime(uint64_t unixTimeSec, uint32_t now) {
+    setenv("TZ", config_.timezone.c_str(), 1);
+    tzset();
+
+    struct timeval tv{};
+    tv.tv_sec  = static_cast<time_t>(unixTimeSec);
+    tv.tv_usec = 0;
+    settimeofday(&tv, nullptr);
+
+    timeSynced_     = true;
+    nextTimeSyncMs_ = now + config_.timeSyncIntervalMs;
+
+    if (events_.onTimeSynced) {
+        events_.onTimeSynced(unixTimeSec);
+    }
+}
+
+uint32_t ConnectivityClient::randomRangeMs(uint32_t minMs, uint32_t maxMs) const {
+    if (maxMs <= minMs) {
+        return minMs;
+    }
+    const uint32_t span = maxMs - minMs;
+    return minMs + (esp_random() % (span + 1u));
+}
+
+uint32_t ConnectivityClient::nowMs() {
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
+}
+
+} // namespace connectivity

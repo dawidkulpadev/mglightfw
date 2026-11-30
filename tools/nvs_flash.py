@@ -52,13 +52,13 @@ def run_esptool(port, baud, offset, bin_path):
         sys.exit(1)
 
     cmd = [
-        "python3",
+        sys.executable,
         "-m", "esptool",
         "--port", port,
-        "--baud", baud,
+        "--baud", str(baud),
         "write_flash",
         offset,
-        bin_path
+        bin_path,
     ]
 
     print(f"[*] Starting flash process...")

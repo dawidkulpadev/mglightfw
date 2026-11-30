@@ -21,4 +21,5 @@
 #ifndef CA_CERTS_BUNDLE_H
 #define CA_CERTS_BUNDLE_H
 extern const unsigned char rootca_crt_bundle_start[];
+extern const size_t  rootca_crt_bundle_size;
 #endif

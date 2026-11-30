@@ -17,16 +17,17 @@
 
     Please feel free to contact me at any time by email <dawidkulpadev@gmail.com>
 */
+#ifndef MGLIGHTFW_DEVICECONFIG_H
+#define MGLIGHTFW_DEVICECONFIG_H
 
-#ifndef UNTITLED_DEVICECONFIG_H
-#define UNTITLED_DEVICECONFIG_H
+#include <cstdint>
+#include <string>
 
-#include <WString.h>
-#include "bleln/BLELNBase.h"
+#include "bleln/BLELNCrypto.h"
 
-#define DEVICE_CONFIG_ROLE_AUTO     '0'
-#define DEVICE_CONFIG_ROLE_SERVER   '1'
-#define DEVICE_CONFIG_ROLE_CLIENT   '2'
+#define DEVICE_CONFIG_ROLE_AUTO     'A'
+#define DEVICE_CONFIG_ROLE_SERVER   'S'
+#define DEVICE_CONFIG_ROLE_CLIENT   'C'
 
 #define CONFIGMANAGER_KEY_PSK       "psk"
 #define CONFIGMANAGER_KEY_SSID      "ssid"
@@ -34,14 +35,13 @@
 #define CONFIGMANAGER_KEY_UID       "uid"
 #define CONFIGMANAGER_KEY_TIMEZONE  "tz"
 #define CONFIGMANAGER_KEY_ROLE      "role"
-#define CONFIGMANAGER_KEY_CERTSIGN  "certsign"
+#define CONFIGMANAGER_KEY_CERTSIGN  "cert_sign"
 
 #define CONFIGMANAGER_KEY_DLI       "dli"
 #define CONFIGMANAGER_KEY_DS        "ds"
 #define CONFIGMANAGER_KEY_DE        "de"
 #define CONFIGMANAGER_KEY_SSD       "ssd"
 #define CONFIGMANAGER_KEY_SRD       "srd"
-
 
 class DeviceConfig {
 public:
@@ -58,21 +58,23 @@ public:
     void setTimezone(std::string v);
     void setRole(char role);
 
-    // id
+    // Identity
     std::string getUid() const;
-    std::string getPicklock();
+    std::string getPicklock() const;
     const uint8_t* getCertSign() const;
 
     void setUid(std::string v);
     void setPicklock(std::string v);
-    void setCertSignFromBase64(const std::string& b64);
+    void setCertSign(const uint8_t* sign64);
+    bool setCertSignFromBase64(const std::string& b64);
 
-    // cert
+    // Factory keys
     const uint8_t* getManuPubKey() const;
     const uint8_t* getMyPrivateKey() const;
     const uint8_t* getMyPublicKey() const;
+    bool hasValidFactoryKeys() const;
 
-    // day
+    // Day schedule
     void setDli(int v);
     void setDs(int v);
     void setDe(int v);
@@ -95,29 +97,31 @@ public:
     void factoryReset();
 
 private:
-    // base
+    static char normalizeRole(char rawRole);
+
+    // Base
     std::string ssid;
     std::string psk;
-    std::string tz;
-    char role{};
+    std::string tz = "UTC0";
+    char role = DEVICE_CONFIG_ROLE_AUTO;
 
-    // id
-    std::string uid;
+    // Identity
+    std::string uid = "-1";
     std::string picklock;
-    uint8_t certSign[BLELN_MANU_SIGN_LEN]{};
+    uint8_t certSign[bleln::BLELNCrypto::P256_SIG_LEN]{};
 
-    // cert
-    uint8_t manuPubKey[BLELN_MANU_PUB_KEY_LEN]{};
-    uint8_t myPrivateKey[BLELN_DEV_PRIV_KEY_LEN]{};
-    uint8_t myPublicKey[BLELN_DEV_PUB_KEY_LEN]{};
+    // Factory keys
+    uint8_t manuPubKey[bleln::BLELNCrypto::P256_PUB_KEY_RAW_LEN]{};
+    uint8_t myPrivateKey[bleln::BLELNCrypto::P256_PRIV_KEY_LEN]{};
+    uint8_t myPublicKey[bleln::BLELNCrypto::P256_PUB_KEY_RAW_LEN]{};
+    bool factoryKeysLoaded = false;
 
-    // day
-    int dli=1000; //Daylight intensity (in min since 00:00)
-    int ds{};   //Day start (in min since 00:00)
-    int de{};   //Day end (in min since 00:00)
-    int ssd{};  //Sunset duration (in min since 00:00)
-    int srd{};  //Sunrise duration (in min since 00:00)
+    // Day schedule
+    int dli = 0; // Daylight intensity (promile: 0..1000)
+    int ds  = 0; // Day start (min since 00:00)
+    int de  = 0; // Day end (min since 00:00)
+    int ssd = 0; // Sunset duration (min)
+    int srd = 0; // Sunrise duration (min)
 };
 
-
-#endif //UNTITLED_DEVICECONFIG_H
+#endif // MGLIGHTFW_DEVICECONFIG_H
