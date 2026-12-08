@@ -20,8 +20,6 @@
 
 #ifndef MGLIGHTFW_G2_CONNECTIVITY_H
 #define MGLIGHTFW_G2_CONNECTIVITY_H
-
-
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -33,19 +31,21 @@
 
 #include "../bleln/BLELNIdentity.h"
 #include "../bleln/BLELNRadio.h"
+#include "../ota/OtaManager.h"
 #include "ConnectivityClient.h"
 #include "ConnectivityConfig.h"
 #include "ConnectivityProtocol.h"
 #include "ConnectivityServer.h"
 #include "HttpApiClient.h"
+#include "OtaProxy.h"
 #include "WiFiManager.h"
 
 namespace connectivity {
 
 enum class DeviceRole : uint8_t {
-    Auto,        // 'A' — start jako klient, awans na serwer przy braku innego serwera
-    ForceServer, // 'S' — zawsze serwer (z retry Wi-Fi, bez degradacji)
-    ForceClient  // 'C' — zawsze klient (nigdy nie włącza Wi-Fi ani serwera)
+    Auto,
+    ForceServer,
+    ForceClient
 };
 
 enum class OperatingMode : uint8_t {
@@ -55,12 +55,18 @@ enum class OperatingMode : uint8_t {
     PromotingWaitWifi,
     PromotingFinalScan,
     ServerWaitWifi,
-    Server
+    Server,
+    SelfOta
 };
 
 struct ConnectivityOptions {
     bool                  configMode     = false;
     DeviceRole            role           = DeviceRole::Auto;
+
+    // Identyfikacja sprzętu i oprogramowania (do OTA)
+    uint16_t              hwId           = 0;
+    uint32_t              fwVersion      = 0;
+    std::string           ownPicklock;
 
     // Tożsamość BLELN i parametry radia
     std::string           bleDeviceName  = "BLELN-Dev";
@@ -69,36 +75,41 @@ struct ConnectivityOptions {
     bool                  verifySelfCert = true;
 
     // UUID serwisów BLE
-    std::string           httpServiceUuid;   // np. BLELN_HTTP_REQUESTER_UUID
-    std::string           configServiceUuid; // np. BLELN_CONFIG_UUID
+    std::string           httpServiceUuid;
+    std::string           configServiceUuid;
 
-    // Konfiguracja Wi-Fi i backendu HTTPS (wymagane dla Auto / ForceServer)
+    // Konfiguracja Wi-Fi, HTTPS i proxy OTA
     std::string           wifiSsid;
     std::string           wifiPsk;
     std::string           timezone       = "UTC0";
     WiFiTimeouts          wifiTimeouts{};
     HttpClientConfig      httpConfig{};
+    OtaProxyConfig        otaProxyConfig{};
 
-    // Tryb konfiguracji (configStorage wymagany wyłącznie gdy configMode == true)
-    IConfigStorage*       configStorage    = nullptr;
-    bool                  configWifiScan   = true;
+    // Tryb konfiguracji
+    IConfigStorage*       configStorage  = nullptr;
+    bool                  configWifiScan = true;
 
     // Parametry przełączania ról i ochrony przed split-brain
-    uint32_t initialCheckMinMs            = 1500;
-    uint32_t initialCheckMaxMs            = 18000;  // Rozrzut startowy dla grupy lamp po powrocie zasilania
-    uint32_t serverCheckIntervalMs        = 300000; // 5 min
-    uint32_t initialOtherServerCheckMinMs = 15000;  // Pierwsze sprawdzenie kolizji po promocji
-    uint32_t initialOtherServerCheckMaxMs = 25000;
-    uint32_t otherServerCheckIntervalMs   = 300000; // 5 min
-    uint32_t finalPrePromoteScanMs        = 2500;
-    uint32_t wifiRetryCooldownMs          = 30000;
+    uint32_t              initialCheckMinMs            = 1500;
+    uint32_t              initialCheckMaxMs            = 18000;
+    uint32_t              serverCheckIntervalMs        = 300000;
+    uint32_t              initialOtherServerCheckMinMs = 15000;
+    uint32_t              initialOtherServerCheckMaxMs = 25000;
+    uint32_t              otherServerCheckIntervalMs   = 300000;
+    uint32_t              finalPrePromoteScanMs        = 2500;
+    uint32_t              wifiRetryCooldownMs          = 30000;
 };
 
 struct ConnectivityEvents {
     std::function<void(uint16_t requestId, ApiError err, uint16_t httpStatus, const std::string& body)> onApiResponse;
     std::function<void(OperatingMode newMode)> onModeChanged;
     std::function<void(uint64_t unixTimeSec)> onTimeSynced;
-    std::function<OtaChunkResponseMsg(const OtaChunkRequestMsg& req)> onOtaChunkRequest;
+
+    // Zdarzenia OTA
+    std::function<void(uint8_t percent)> onOtaProgress;
+    std::function<void(bool success, ota::OtaError err)> onOtaCompleted;
+    std::function<void()> onBeforeOtaReboot;
 };
 
 class Connectivity {
@@ -111,7 +122,6 @@ public:
     Connectivity(Connectivity&&) = delete;
     Connectivity& operator=(Connectivity&&) = delete;
 
-
     bool start(const ConnectivityOptions& options, ConnectivityEvents events);
     void stop(bool deinitRadio = false);
     void loop();
@@ -121,18 +131,23 @@ public:
                             const std::string& picklock,
                             const std::string& payload);
 
-
     uint16_t requestApiTalk(char methodChar,
                             const std::string& endpoint,
                             const std::string& picklock,
                             const std::string& payload);
 
-    // --- Stan i diagnostyka ---
+    /**
+     * Sygnalizuje dostępność aktualizacji (wywoływane po odebraniu "UA": 1 z backendu).
+     * Bezpieczne wielowątkowo — właściwy start następuje w loop().
+     */
+    void notifyUpdateAvailable();
 
     OperatingMode getMode() const;
     bool isRunning() const;
     bool isReadyForApi() const;
     bool isTimeSynced() const;
+    bool isOtaActive() const;
+    uint8_t getOtaProgressPercent() const;
 
     static DeviceRole roleFromChar(char roleChar);
     static char roleToChar(DeviceRole role);
@@ -142,7 +157,15 @@ private:
         None,
         PromoteToServer,
         DemoteToClient,
-        HandleServerWifiLost
+        HandleServerWifiLost,
+        StartSelfOta
+    };
+
+    enum class OtaFlowState : uint8_t {
+        Idle,
+        FetchingMeta,
+        DownloadingBle,
+        DownloadingHttps
     };
 
     void enterConfigMode();
@@ -151,6 +174,7 @@ private:
     void enterPromotingFinalScan(uint32_t now);
     void enterServerWaitWifi(uint32_t now, uint32_t initialDelayMs);
     void enterServerMode();
+    void enterSelfOtaMode(uint32_t now);
 
     void stopActiveRoleComponents();
     void setMode(OperatingMode newMode, OperatingMode apiMode);
@@ -159,16 +183,23 @@ private:
     void tickPromotingWaitWifi(uint32_t now);
     void tickPromotingFinalScan(uint32_t now);
     void tickServerWaitWifi(uint32_t now);
+    void tickOtaFlow(uint32_t now);
+    void tickSelfOta(uint32_t now);
+
+    void handleInternalApiResponse(uint16_t reqId, ApiError err, uint16_t httpStatus, const std::string& body);
+    void handleOtaMetaResponse(ApiError err, uint16_t httpStatus, const std::string& body);
+    void handleSelfOtaHttpResponse(const HttpOtaRangeResponse& resp);
+    void exitSelfOtaToNormalMode(uint32_t now, bool clearCheckpoint, ota::OtaError err);
+    void finalizeAndRebootOta();
 
     static uint32_t nowMs();
 
-    // Rdzeń współdzielony przez wszystkie tryby
     bleln::BLELNRadio     radio_;
     bleln::BLELNIdentity  identity_;
     WiFiManager           wifiManager_;
     HttpApiClient         httpClient_;
+    ota::OtaManager       otaManager_;
 
-    // Komponenty trybów
     std::unique_ptr<ConnectivityClient> client_;
     std::unique_ptr<ConnectivityServer> server_;
     std::unique_ptr<ConnectivityConfig> configMode_;
@@ -177,23 +208,34 @@ private:
     ConnectivityEvents  events_{};
 
     SemaphoreHandle_t apiMtx_ = nullptr;
+    SemaphoreHandle_t otaMtx_ = nullptr;
 
-    // Stan widoczny wielowątkowo
     std::atomic<OperatingMode> mode_{OperatingMode::Stopped};
-    OperatingMode              apiAcceptingMode_ = OperatingMode::Stopped; // apiMtx_
+    OperatingMode              apiAcceptingMode_ = OperatingMode::Stopped;
 
-    // Wynik ostatecznego skanu przed promocją
     std::atomic<bool> finalScanDone_{false};
     std::atomic<bool> finalScanFoundServer_{false};
 
-    // Stan wyłącznie wątku loop()
     PendingAction pendingAction_      = PendingAction::None;
     uint32_t      stateEnteredMs_     = 0;
     uint32_t      wifiRetryAfterMs_   = 0;
     bool          wifiConnectPending_ = false;
+
+    // Stan przepływu OTA
+    std::atomic<bool>         otaRequested_{false};
+    std::atomic<OtaFlowState> otaFlowState_{OtaFlowState::Idle};
+    std::atomic<uint8_t>      otaProgressPct_{0};
+    uint16_t                  otaMetaReqId_       = 0;
+    uint32_t                  otaMetaSentMs_      = 0;
+
+    // Stan pobierania Self-OTA po HTTPS (współdzielony z wątkiem HttpApi przez otaMtx_)
+    bool                 selfOtaReqInFlight_  = false;
+    bool                 selfOtaRespReady_    = false;
+    HttpOtaRangeResponse selfOtaResp_{};
+    uint32_t             selfOtaNextAttemptMs_ = 0;
+    uint8_t              selfOtaRetries_       = 0;
 };
 
 } // namespace connectivity
-
 
 #endif //MGLIGHTFW_G2_CONNECTIVITY_H

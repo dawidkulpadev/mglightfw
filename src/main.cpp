@@ -95,6 +95,8 @@
 #include "config.h"
 #include "connectivity/Connectivity.h"
 
+#include "ota/OtaManager.h"
+
 namespace {
 
 constexpr uint8_t  PRODUCT_GENERATION            = 2;
@@ -255,6 +257,7 @@ const char* operatingModeName(connectivity::OperatingMode mode) {
         case connectivity::OperatingMode::PromotingFinalScan: return "PromotingFinalScan";
         case connectivity::OperatingMode::ServerWaitWifi:     return "ServerWaitWifi";
         case connectivity::OperatingMode::Server:             return "Server";
+        case connectivity::OperatingMode::SelfOta:      return "SelfOta";
     }
     return "Unknown";
 }
@@ -285,6 +288,9 @@ int      btnPressCnt       = 0;
 uint32_t lastLedChangeMs   = 0;
 uint8_t  ledState          = LOW;
 uint32_t nextApiTalkMs     = 0;
+
+bool     appBootConfirmed = false;
+uint32_t bootStartedMs    = 0;
 
 // ============================================================================
 // Funkcje pomocnicze
@@ -415,6 +421,12 @@ void handleDayConfigApiResponse(uint16_t /*requestId*/,
         val = getUIntValue(body, "\"SRD\":");
         if (val >= 0 && val != configs.getSrd()) { configs.setSrd(val); changed = true; }
 
+        const int ua = getUIntValue(body, "\"UA\":");
+        if (ua == 1) {
+            Serial.println("main - Update allowed (UA=1), notifying Connectivity");
+            connectivityMgr.notifyUpdateAvailable();
+        }
+
         ds  = configs.getDs();
         de  = configs.getDe();
         ssd = configs.getSsd();
@@ -462,6 +474,10 @@ connectivity::ConnectivityOptions buildConnectivityOptions() {
 
     opts.configStorage  = &configStorage;
     opts.configWifiScan = true;
+
+    opts.hwId        = static_cast<uint16_t>(hw_id);
+    opts.fwVersion   = static_cast<uint32_t>(fw_version);
+    opts.ownPicklock = configs.getPicklock();
 
     return opts;
 }
@@ -514,6 +530,21 @@ void setup() {
         Serial.printf("main - Time synced: %llu\r\n", static_cast<unsigned long long>(unixSec));
     };
 
+    connEvents.onOtaProgress = [](uint8_t percent) {
+        Serial.printf("main - OTA progress: %u%%\r\n", static_cast<unsigned>(percent));
+    };
+    connEvents.onOtaCompleted = [](bool success, ota::OtaError err) {
+        Serial.printf("main - OTA finished: success=%d, err=%u\r\n",
+                      success ? 1 : 0, static_cast<unsigned>(err));
+    };
+    connEvents.onBeforeOtaReboot = []() {
+        Serial.println("main - OTA ready, shutting down light & fan before reboot");
+        light.setIntensity(0.0f);
+        digitalWrite(pinout_fan, LOW);
+    };
+
+    bootStartedMs = millis();
+
     if (!connectivityMgr.start(connOpts, std::move(connEvents))) {
         Serial.println("[E] main - Failed to start Connectivity (check certSignature / options)!");
     }
@@ -549,6 +580,13 @@ void setup() {
 void loop() {
     if (factoryResetRequested.load()) {
         performFactoryReset();
+    }
+
+    if (!appBootConfirmed && (millis() - bootStartedMs) >= 15000UL) {
+        appBootConfirmed = true;
+        if (ota::OtaManager::confirmRunningAppIfPending()) {
+            Serial.println("main - Running firmware confirmed (rollback cancelled)");
+        }
     }
 
     const uint32_t now = millis();

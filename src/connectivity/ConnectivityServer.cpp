@@ -17,13 +17,11 @@
 
     Please feel free to contact me at any time by email <dawidkulpadev@gmail.com>
 */
-
 #include "ConnectivityServer.h"
 
 #include <utility>
 
 #include <esp_timer.h>
-
 #if __has_include(<esp_random.h>)
     #include <esp_random.h>
 #else
@@ -44,7 +42,8 @@ ConnectivityServer::ConnectivityServer(bleln::BLELNRadio& radio,
       identity_(identity),
       wifiManager_(wifiManager),
       httpClient_(httpClient),
-      transport_(radio, identity) {
+      transport_(radio, identity),
+      otaProxy_(httpClient) {
     mutex_ = xSemaphoreCreateMutex();
 }
 
@@ -76,13 +75,36 @@ bool ConnectivityServer::start(const ServerConfig& config, ServerEvents events) 
         xSemaphoreGive(mutex_);
     }
 
+    const std::string ownMacHex = HttpApiClient::formatMacHex(identity_.getSelfCertificate().mac);
+
+    const bool proxyStarted = otaProxy_.start(
+        config_.otaProxyConfig,
+        ownMacHex,
+        config_.ownPicklock,
+        [this](uint16_t connHandle, const OtaChunkResponseMsg& resp) {
+            this->sendBleOtaResponse(connHandle, resp);
+        },
+        [this]() {
+            return transport_.getConnectedCount() > 1 || httpClient_.getPendingApiCount() > 0;
+        }
+    );
+    if (!proxyStarted) {
+        return false;
+    }
+
     const bool httpStarted = httpClient_.start(
         config_.httpConfig,
         [this](const HttpApiResponse& resp) {
             this->onHttpResponse(resp);
+        },
+        [this](const HttpOtaRangeResponse& resp) {
+            if (resp.clientHandle != HttpOtaRangeRequest::LOCAL_HANDLE) {
+                this->otaProxy_.onHttpRangeResponse(resp);
+            }
         }
     );
     if (!httpStarted) {
+        otaProxy_.stop();
         return false;
     }
 
@@ -104,10 +126,9 @@ bool ConnectivityServer::start(const ServerConfig& config, ServerEvents events) 
         config_.advName,
         !config_.allowDemotion
     );
-
-
     if (!bleStarted) {
         httpClient_.stop();
+        otaProxy_.stop();
         return false;
     }
 
@@ -116,7 +137,6 @@ bool ConnectivityServer::start(const ServerConfig& config, ServerEvents events) 
         config_.initialOtherServerCheckMinMs,
         config_.initialOtherServerCheckMaxMs
     );
-
     stateEnteredMs_         = now;
     wifiFailureReported_    = false;
     state_.store(State::Active);
@@ -130,6 +150,7 @@ void ConnectivityServer::stop() {
 
     radio_.stopScan();
     transport_.stop();
+    otaProxy_.stop();
     httpClient_.stop();
 
     if (mutex_ != nullptr && xSemaphoreTake(mutex_, pdMS_TO_TICKS(500)) == pdTRUE) {
@@ -205,6 +226,7 @@ void ConnectivityServer::loop() {
 
     const uint32_t now = nowMs();
 
+    otaProxy_.tick(now);
     deliverLocalResponses();
     if (state_.load() == State::Stopped) {
         return;
@@ -225,6 +247,7 @@ void ConnectivityServer::loop() {
         if (config_.allowDemotion &&
             wifiManager_.isConnected() &&
             !transport_.hasConnectedPeers() &&
+            !otaProxy_.isBusy() &&
             httpClient_.getPendingCount() == 0 &&
             static_cast<int32_t>(now - nextOtherServerCheckMs_) >= 0) {
             startOtherServerScan(now);
@@ -266,7 +289,7 @@ void ConnectivityServer::loop() {
     }
 
     if (curState == State::DrainingForDemotion) {
-        const bool queuesEmpty = (httpClient_.getPendingCount() == 0);
+        const bool queuesEmpty = (httpClient_.getPendingCount() == 0) && !otaProxy_.isBusy();
         const bool noClients   = !transport_.hasConnectedPeers();
         const bool timedOut    = (now - stateEnteredMs_) >= config_.drainTimeoutMs;
 
@@ -298,6 +321,8 @@ void ConnectivityServer::onPeerAuthorised(const bleln::PeerInfo& peer) {
 }
 
 void ConnectivityServer::onPeerDisconnected(uint16_t connHandle) {
+    otaProxy_.onPeerDisconnected(connHandle);
+
     if (mutex_ == nullptr) {
         return;
     }
@@ -394,21 +419,42 @@ void ConnectivityServer::handleOtaRequestPacket(uint16_t connHandle, const uint8
         return;
     }
 
-    OtaChunkResponseMsg resp{};
-    resp.fwId   = req.fwId;
-    resp.sector = req.sector;
-    resp.page   = req.page;
-
-    if (events_.onOtaChunkRequest) {
-        resp = events_.onOtaChunkRequest(req);
-    } else {
-        resp.status = OtaStatus::NotFound;
+    if (state_.load() == State::DrainingForDemotion) {
+        OtaChunkResponseMsg busy{};
+        busy.fwId      = req.fwId;
+        busy.offset    = req.offset;
+        busy.status    = OtaStatus::Busy;
+        busy.backoffMs = config_.otaProxyConfig.busyBackoffMs;
+        sendBleOtaResponse(connHandle, busy);
+        return;
     }
 
-    std::vector<uint8_t> wire;
-    if (ConnectivityProtocol::encodeOtaChunkResponse(resp, wire)) {
-        transport_.sendData(connHandle, wire.data(), wire.size());
+    PeerRecord peer{};
+    bool foundPeer = false;
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
+        const auto it = peers_.find(connHandle);
+        if (it != peers_.end()) {
+            peer      = it->second;
+            foundPeer = true;
+        }
+        xSemaphoreGive(mutex_);
     }
+
+    if (!foundPeer || peer.macHex.empty()) {
+        OtaChunkResponseMsg errResp{};
+        errResp.fwId   = req.fwId;
+        errResp.offset = req.offset;
+        errResp.status = OtaStatus::Unauthorized;
+        sendBleOtaResponse(connHandle, errResp);
+        return;
+    }
+
+    otaProxy_.handleChunkRequest(
+        connHandle,
+        peer.macHex,
+        static_cast<uint8_t>(peer.deviceType),
+        req
+    );
 }
 
 void ConnectivityServer::onHttpResponse(const HttpApiResponse& resp) {
@@ -448,6 +494,16 @@ void ConnectivityServer::sendBleApiError(uint16_t connHandle, uint16_t requestId
     }
 }
 
+void ConnectivityServer::sendBleOtaResponse(uint16_t connHandle, const OtaChunkResponseMsg& resp) {
+    if (state_.load() == State::Stopped) {
+        return;
+    }
+    std::vector<uint8_t> wire;
+    if (ConnectivityProtocol::encodeOtaChunkResponse(resp, wire)) {
+        transport_.sendData(connHandle, wire.data(), wire.size());
+    }
+}
+
 void ConnectivityServer::deliverLocalResponses() {
     std::deque<HttpApiResponse> ready;
     if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
@@ -468,10 +524,10 @@ void ConnectivityServer::deliverLocalResponses() {
 }
 
 // ============================================================================
-// Elekcja innego serwera z deterministycznym tie-breakerem po MAC
+// Elekcja innego serwera (ForceServer > Auto, potem wyższy MAC + filtr userTag)
 // ============================================================================
 
-    void ConnectivityServer::startOtherServerScan(uint32_t now) {
+void ConnectivityServer::startOtherServerScan(uint32_t now) {
     if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
         scanFinished_              = false;
         higherPriorityServerFound_ = false;

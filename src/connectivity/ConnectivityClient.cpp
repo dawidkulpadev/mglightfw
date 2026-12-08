@@ -19,6 +19,7 @@
 */
 #include "ConnectivityClient.h"
 
+#include <algorithm>
 #include <ctime>
 #include <sys/time.h>
 #include <utility>
@@ -108,6 +109,14 @@ bool ConnectivityClient::start(const ClientConfig& config, ClientEvents events) 
     responseHandled_   = false;
     firstCheckDone_    = !config_.enablePeriodicServerCheck;
 
+    otaActive_            = false;
+    otaFwId_              = 0;
+    otaOffset_            = 0;
+    otaTotalSize_         = 0;
+    otaBurstBytes_        = 0;
+    nextOtaBurstMs_       = now;
+    otaConsecutiveErrors_ = 0;
+
     const uint32_t initialDelay = randomRangeMs(config_.initialCheckMinMs, config_.initialCheckMaxMs);
     nextServerCheckMs_ = now + initialDelay;
     nextTimeSyncMs_    = now + initialDelay + 2000u;
@@ -139,12 +148,18 @@ void ConnectivityClient::stop() {
 
     const auto respCb = events_.onApiResponse;
 
-    state_           = State::Stopped;
-    activeJob_       = ActiveJob::None;
-    activeApiReq_    = ApiRequestMsg{};
-    retryCount_      = 0;
-    responseHandled_ = false;
-    events_          = ClientEvents{};
+    state_                = State::Stopped;
+    activeJob_            = ActiveJob::None;
+    activeApiReq_         = ApiRequestMsg{};
+    retryCount_           = 0;
+    responseHandled_      = false;
+    otaActive_            = false;
+    otaFwId_              = 0;
+    otaOffset_            = 0;
+    otaTotalSize_         = 0;
+    otaBurstBytes_        = 0;
+    otaConsecutiveErrors_ = 0;
+    events_               = ClientEvents{};
 
     if (respCb) {
         for (const auto& req : cancelled) {
@@ -192,6 +207,40 @@ void ConnectivityClient::requestTimeSync() {
         forceTimeSync_ = true;
         xSemaphoreGive(mutex_);
     }
+}
+
+bool ConnectivityClient::startOtaTransfer(uint32_t fwId,
+                                          uint32_t startOffset,
+                                          uint32_t totalSize,
+                                          uint16_t chunkSize) {
+    if (state_ == State::Stopped || fwId == 0 || totalSize == 0 || startOffset >= totalSize) {
+        return false;
+    }
+
+    otaFwId_              = fwId;
+    otaOffset_            = startOffset;
+    otaTotalSize_         = totalSize;
+    otaChunkSize_         = (chunkSize > 0 && chunkSize <= ConnectivityProtocol::MAX_OTA_CHUNK_DATA_LEN)
+                                ? chunkSize
+                                : ConnectivityProtocol::MAX_OTA_CHUNK_DATA_LEN;
+    otaBurstBytes_        = 0;
+    otaConsecutiveErrors_ = 0;
+    nextOtaBurstMs_       = nowMs() + 1000u;
+    otaActive_            = true;
+    return true;
+}
+
+void ConnectivityClient::cancelOtaTransfer() {
+    otaActive_            = false;
+    otaFwId_              = 0;
+    otaOffset_            = 0;
+    otaTotalSize_         = 0;
+    otaBurstBytes_        = 0;
+    otaConsecutiveErrors_ = 0;
+}
+
+bool ConnectivityClient::isOtaTransferActive() const {
+    return otaActive_;
 }
 
 ConnectivityClient::State ConnectivityClient::getState() const {
@@ -340,6 +389,21 @@ void ConnectivityClient::handleAuthorised(uint32_t now) {
         return;
     }
 
+    if (activeJob_ == ActiveJob::OtaBurst) {
+        if (!otaActive_ || otaOffset_ >= otaTotalSize_) {
+            responseHandled_ = true;
+            finishActiveJobSuccess(now);
+            beginDisconnect(now);
+            return;
+        }
+        otaBurstBytes_ = 0;
+        if (!sendNextOtaChunkRequest(now)) {
+            finishActiveJobWithError(ApiError::InvalidRequest, now);
+            beginDisconnect(now);
+        }
+        return;
+    }
+
     std::vector<uint8_t> packet;
     bool encoded = false;
 
@@ -404,7 +468,125 @@ void ConnectivityClient::handleMessageRx(const std::vector<uint8_t>& data, uint3
 
         finishActiveJobSuccess(now);
         beginDisconnect(now);
+        return;
     }
+
+    if (activeJob_ == ActiveJob::OtaBurst && msgType == MsgType::OtaChunkResponse) {
+        OtaChunkResponseMsg otaResp{};
+        if (!ConnectivityProtocol::decodeOtaChunkResponse(data.data(), data.size(), otaResp)) {
+            return;
+        }
+        handleOtaChunkResponse(otaResp, now);
+    }
+}
+
+void ConnectivityClient::handleOtaChunkResponse(const OtaChunkResponseMsg& resp, uint32_t now) {
+    if (!otaActive_ || resp.fwId != otaFwId_ || resp.offset != otaOffset_) {
+        return;
+    }
+
+    if (resp.status == OtaStatus::Ok) {
+        const uint32_t remaining = otaTotalSize_ - otaOffset_;
+        if (resp.data.empty() || resp.data.size() > remaining) {
+            finishActiveJobWithError(ApiError::InvalidRequest, now);
+            beginDisconnect(now);
+            return;
+        }
+
+        const bool writtenOk =
+            events_.onOtaChunkReceived &&
+            events_.onOtaChunkReceived(resp.fwId, resp.offset, resp.data.data(), resp.data.size());
+
+        if (!writtenOk) {
+            const auto finCb = events_.onOtaFinished;
+            cancelOtaTransfer();
+            responseHandled_ = true;
+            finishActiveJobSuccess(now);
+            beginDisconnect(now);
+            if (finCb) {
+                finCb(false, OtaStatus::Error);
+            }
+            return;
+        }
+
+        otaOffset_            += static_cast<uint32_t>(resp.data.size());
+        otaBurstBytes_        += static_cast<uint32_t>(resp.data.size());
+        otaConsecutiveErrors_  = 0;
+        nextServerCheckMs_     = now + config_.serverCheckIntervalMs;
+
+        // 1. Pobieranie całego obrazu zakończone
+        if (otaOffset_ >= otaTotalSize_) {
+            const auto finCb = events_.onOtaFinished;
+            cancelOtaTransfer();
+            responseHandled_ = true;
+            finishActiveJobSuccess(now);
+            beginDisconnect(now);
+            if (finCb) {
+                finCb(true, OtaStatus::Ok);
+            }
+            return;
+        }
+
+        // 2. Koniec serii (sugestia backoffMs z serwera, limit bajtów lub oczekujące zapytanie API)
+        if (resp.backoffMs > 0 ||
+            otaBurstBytes_ >= config_.otaMaxBurstBytes ||
+            hasPendingApiRequests()) {
+            const uint32_t pause = (resp.backoffMs > 0) ? resp.backoffMs : config_.otaDefaultPauseMs;
+            nextOtaBurstMs_  = now + pause;
+            responseHandled_ = true;
+            finishActiveJobSuccess(now);
+            beginDisconnect(now);
+            return;
+        }
+
+        // 3. Kontynuacja serii na tym samym, już zautoryzowanym połączeniu BLE
+        if (!sendNextOtaChunkRequest(now)) {
+            nextOtaBurstMs_  = now + config_.otaErrorPauseMs;
+            responseHandled_ = true;
+            finishActiveJobSuccess(now);
+            beginDisconnect(now);
+        }
+        return;
+    }
+
+    if (resp.status == OtaStatus::Busy) {
+        nextOtaBurstMs_  = now + ((resp.backoffMs > 0) ? resp.backoffMs : config_.otaBusyPauseMs);
+        responseHandled_ = true;
+        finishActiveJobSuccess(now);
+        beginDisconnect(now);
+        return;
+    }
+
+    if (resp.status == OtaStatus::Unauthorized || resp.status == OtaStatus::NotFound) {
+        const auto finCb = events_.onOtaFinished;
+        cancelOtaTransfer();
+        responseHandled_ = true;
+        finishActiveJobSuccess(now);
+        beginDisconnect(now);
+        if (finCb) {
+            finCb(false, resp.status);
+        }
+        return;
+    }
+
+    // Tymczasowy błąd OtaStatus::Error
+    ++otaConsecutiveErrors_;
+    if (otaConsecutiveErrors_ >= config_.otaMaxConsecutiveErrors) {
+        const auto finCb = events_.onOtaFinished;
+        cancelOtaTransfer();
+        responseHandled_ = true;
+        finishActiveJobSuccess(now);
+        beginDisconnect(now);
+        if (finCb) {
+            finCb(false, OtaStatus::Error);
+        }
+        return;
+    }
+
+    nextOtaBurstMs_  = now + ((resp.backoffMs > 0) ? resp.backoffMs : config_.otaErrorPauseMs);
+    responseHandled_ = true;
+    finishActiveJobSuccess(now);
+    beginDisconnect(now);
 }
 
 void ConnectivityClient::handleDisconnected(int /*reason*/, bool /*wasAuthorised*/, uint32_t now) {
@@ -437,7 +619,7 @@ void ConnectivityClient::handleAuthFailed(bleln::SessionFailReason /*reason*/, u
 }
 
 // ============================================================================
-// Harmonogram w Idle i obsługa timeoutów
+// Harmonogram w Idle (API -> TimeSync -> ServerCheck -> OtaBurst) i timeouty
 // ============================================================================
 
 void ConnectivityClient::tickIdle(uint32_t now) {
@@ -464,6 +646,7 @@ void ConnectivityClient::tickIdle(uint32_t now) {
         xSemaphoreGive(mutex_);
     }
 
+    // 1. Zapytania API (najwyższy priorytet)
     if (hasApiJob) {
         retryCount_      = 0;
         responseHandled_ = false;
@@ -473,6 +656,7 @@ void ConnectivityClient::tickIdle(uint32_t now) {
         return;
     }
 
+    // 2. Synchronizacja czasu NTP
     if (needForceTimeSync || static_cast<int32_t>(now - nextTimeSyncMs_) >= 0) {
         retryCount_      = 0;
         responseHandled_ = false;
@@ -482,9 +666,21 @@ void ConnectivityClient::tickIdle(uint32_t now) {
         return;
     }
 
+    // 3. Okresowe sprawdzenie obecności serwera
     if (config_.enablePeriodicServerCheck &&
         static_cast<int32_t>(now - nextServerCheckMs_) >= 0) {
         beginScan(ActiveJob::ServerCheck, now);
+        return;
+    }
+
+    // 4. Kolejna seria BLE OTA (najniższy priorytet — nie blokuje reszty ruchu)
+    if (otaActive_ && static_cast<int32_t>(now - nextOtaBurstMs_) >= 0) {
+        retryCount_      = 0;
+        responseHandled_ = false;
+        otaBurstBytes_   = 0;
+        if (!beginScan(ActiveJob::OtaBurst, now)) {
+            nextOtaBurstMs_ = now + config_.otaErrorPauseMs;
+        }
     }
 }
 
@@ -575,6 +771,44 @@ bool ConnectivityClient::beginScan(ActiveJob job, uint32_t now) {
     return true;
 }
 
+bool ConnectivityClient::sendNextOtaChunkRequest(uint32_t now) {
+    if (!otaActive_ || otaOffset_ >= otaTotalSize_) {
+        return false;
+    }
+
+    const uint32_t remaining = otaTotalSize_ - otaOffset_;
+    const uint16_t reqLen    = static_cast<uint16_t>(
+        std::min<uint32_t>(otaChunkSize_, remaining)
+    );
+
+    OtaChunkRequestMsg req{};
+    req.fwId   = otaFwId_;
+    req.offset = otaOffset_;
+    req.reqLen = reqLen;
+
+    std::vector<uint8_t> packet;
+    if (!ConnectivityProtocol::encodeOtaChunkRequest(req, packet) ||
+        !transport_.sendData(packet.data(), packet.size())) {
+        return false;
+    }
+
+    state_          = State::WaitingResponse;
+    stateEnteredMs_ = now;
+    return true;
+}
+
+bool ConnectivityClient::hasPendingApiRequests() const {
+    if (mutex_ == nullptr) {
+        return false;
+    }
+    bool pending = false;
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(5)) == pdTRUE) {
+        pending = !apiQueue_.empty();
+        xSemaphoreGive(mutex_);
+    }
+    return pending;
+}
+
 void ConnectivityClient::beginDisconnect(uint32_t now) {
     if (transport_.isConnected() || transport_.getState() == bleln::ClientState::Connecting) {
         transport_.disconnect();
@@ -609,6 +843,19 @@ void ConnectivityClient::finishActiveJobWithError(ApiError err, uint32_t now) {
 
     if (finishedJob == ActiveJob::TimeSync) {
         nextTimeSyncMs_ = now + config_.timeSyncRetryMs;
+    } else if (finishedJob == ActiveJob::OtaBurst && otaActive_) {
+        ++otaConsecutiveErrors_;
+        nextOtaBurstMs_ = now + config_.otaErrorPauseMs;
+        if (otaConsecutiveErrors_ >= config_.otaMaxConsecutiveErrors) {
+            const auto finCb = events_.onOtaFinished;
+            cancelOtaTransfer();
+            state_          = State::Idle;
+            stateEnteredMs_ = now;
+            if (finCb) {
+                finCb(false, OtaStatus::Error);
+            }
+            return;
+        }
     }
 
     state_          = State::Idle;
@@ -620,9 +867,9 @@ void ConnectivityClient::finishActiveJobWithError(ApiError err, uint32_t now) {
 }
 
 void ConnectivityClient::finishActiveJobSuccess(uint32_t now) {
-    activeJob_       = ActiveJob::None;
-    activeApiReq_    = ApiRequestMsg{};
-    retryCount_      = 0;
+    activeJob_         = ActiveJob::None;
+    activeApiReq_      = ApiRequestMsg{};
+    retryCount_        = 0;
     nextServerCheckMs_ = now + config_.serverCheckIntervalMs;
 }
 

@@ -38,28 +38,29 @@
 #include "../bleln/BLELNServerTransport.h"
 #include "ConnectivityProtocol.h"
 #include "HttpApiClient.h"
+#include "OtaProxy.h"
 #include "WiFiManager.h"
 
 namespace connectivity {
 
 struct ServerConfig {
-    std::string      serviceUuid;                     // np. BLELN_HTTP_REQUESTER_UUID
-    std::string      advName;                         // Nazwa w Scan Response (pusta = domyślna z BLELNRadio)
+    std::string      serviceUuid;
+    std::string      advName;
+    std::string      ownPicklock;                     // Picklock samego serwera (do autoryzacji proxy OTA na backendzie)
     HttpClientConfig httpConfig{};
-    bool             allowDemotion            = true; // true dla roli AUTO, false dla wymuszonego SERVER
-    uint32_t initialOtherServerCheckMinMs = 15000;  // Pierwsze sprawdzenie po promocji
-    uint32_t initialOtherServerCheckMaxMs = 25000;
-    uint32_t         otherServerCheckIntervalMs = 300000; // 5 min
-    uint32_t         otherServerScanDurationMs  = 5000;
-    uint32_t         drainTimeoutMs             = 10000;  // Maksymalny czas na dokończenie bieżących requestów przed degradacją
+    OtaProxyConfig   otaProxyConfig{};
+    bool             allowDemotion                = true;
+    uint32_t         initialOtherServerCheckMinMs = 15000;
+    uint32_t         initialOtherServerCheckMaxMs = 25000;
+    uint32_t         otherServerCheckIntervalMs   = 300000;
+    uint32_t         otherServerScanDurationMs    = 5000;
+    uint32_t         drainTimeoutMs               = 10000;
 };
 
 struct ServerEvents {
     std::function<void(uint16_t requestId, ApiError err, uint16_t httpStatus, const std::string& body)> onLocalApiResponse;
-    std::function<void()> onDemotionRequested; // Wykryto inny serwer o wyższym priorytecie (MAC) i opróżniono kolejki
-    std::function<void()> onWifiUnavailable;   // WiFiManager zgłosił ConnectFailed
-    // Opcjonalny hook pod przyszłe OTA (zwraca gotową odpowiedź na OtaChunkRequest)
-    std::function<OtaChunkResponseMsg(const OtaChunkRequestMsg& req)> onOtaChunkRequest;
+    std::function<void()> onDemotionRequested;
+    std::function<void()> onWifiUnavailable;
 };
 
 class ConnectivityServer {
@@ -111,6 +112,7 @@ private:
     void handleOtaRequestPacket(uint16_t connHandle, const uint8_t* data, size_t len);
 
     void sendBleApiError(uint16_t connHandle, uint16_t requestId, ApiError err);
+    void sendBleOtaResponse(uint16_t connHandle, const OtaChunkResponseMsg& resp);
     void deliverLocalResponses();
     void startOtherServerScan(uint32_t now);
     uint32_t randomRangeMs(uint32_t minMs, uint32_t maxMs) const;
@@ -122,27 +124,25 @@ private:
     WiFiManager&                wifiManager_;
     HttpApiClient&              httpClient_;
     bleln::BLELNServerTransport transport_;
+    OtaProxy                    otaProxy_;
 
     ServerConfig config_{};
     ServerEvents events_{};
 
     mutable SemaphoreHandle_t mutex_ = nullptr;
 
-    // Dane współdzielone z wątkami BLELN_Srv / HttpApi / nimble_host
     std::map<uint16_t, PeerRecord> peers_;
     std::deque<HttpApiResponse>    localResponses_;
-    bool                           scanFinished_             = false;
+    bool                           scanFinished_              = false;
     bool                           higherPriorityServerFound_ = false;
-    uint16_t                       nextLocalReqId_           = 1;
+    uint16_t                       nextLocalReqId_            = 1;
 
-    // state machine
     std::atomic<State> state_{State::Stopped};
-    uint32_t nextOtherServerCheckMs_ = 0;
+    uint32_t           nextOtherServerCheckMs_ = 0;
     uint32_t           stateEnteredMs_         = 0;
     bool               wifiFailureReported_    = false;
 };
 
 } // namespace connectivity
-
 
 #endif //MGLIGHTFW_CONNECTIVITYSERVER_H

@@ -20,7 +20,6 @@
 
 #ifndef MGLIGHTFW_CONNECTIVITYCLIENT_H
 #define MGLIGHTFW_CONNECTIVITYCLIENT_H
-
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -39,27 +38,38 @@
 namespace connectivity {
 
 struct ClientConfig {
-    std::string serviceUuid;                        // UUID serwisu BLELN serwera (np. BLELN_HTTP_REQUESTER_UUID)
-    std::string timezone                 = "UTC0";  // POSIX TZ dla setenv("TZ", ...)
-    bool        enablePeriodicServerCheck = true;   // true dla mglight (AUTO), false dla wymuszonego klienta/sensorów
-    uint32_t    initialCheckMinMs        = 1500;    // Losowe opóźnienie 1. skanu (ochrona przed kolizją po powrocie prądu)
-    uint32_t    initialCheckMaxMs        = 8000;
-    uint32_t    serverCheckIntervalMs    = 300000;  // 5 min
-    uint32_t    timeSyncIntervalMs       = 600000;  // 10 min
-    uint32_t    timeSyncRetryMs          = 15000;   // Ponowienie gdy NTP jeszcze nie zsynchronizowane
-    uint32_t    scanDurationMs           = 5000;
-    uint32_t    connectTimeoutMs         = 12000;
-    uint32_t    responseTimeoutMs        = 15000;
-    uint32_t    disconnectTimeoutMs      = 2000;
-    uint32_t    retryBackoffMs           = 400;
-    uint8_t     maxConnectRetries        = 2;       // Ponowienia np. gdy serwer miał chwilowo zajęte sloty BLE
-    size_t      maxQueuedRequests        = 8;
+    std::string serviceUuid;
+    std::string timezone                  = "UTC0";
+    bool        enablePeriodicServerCheck = true;
+    uint32_t    initialCheckMinMs         = 1500;
+    uint32_t    initialCheckMaxMs         = 18000;
+    uint32_t    serverCheckIntervalMs     = 300000;
+    uint32_t    timeSyncIntervalMs        = 600000;
+    uint32_t    timeSyncRetryMs           = 15000;
+    uint32_t    scanDurationMs            = 5000;
+    uint32_t    connectTimeoutMs          = 12000;
+    uint32_t    responseTimeoutMs         = 15000;
+    uint32_t    disconnectTimeoutMs       = 2000;
+    uint32_t    retryBackoffMs            = 400;
+    uint8_t     maxConnectRetries         = 2;
+    size_t      maxQueuedRequests         = 8;
+
+    // Parametry porcjowania BLE OTA (chronią przed zapchaniem serwera)
+    uint32_t    otaMaxBurstBytes          = 16384;
+    uint32_t    otaDefaultPauseMs         = 15000;
+    uint32_t    otaBusyPauseMs            = 15000;
+    uint32_t    otaErrorPauseMs           = 20000;
+    uint8_t     otaMaxConsecutiveErrors   = 10;
 };
 
 struct ClientEvents {
     std::function<void(uint16_t requestId, ApiError err, uint16_t httpStatus, const std::string& body)> onApiResponse;
     std::function<void(uint64_t unixTimeSec)> onTimeSynced;
     std::function<void()> onServerUnavailable;
+
+    // Zwraca false, jeśli zapis do Flasha nie powiódł się (przerywa transfer)
+    std::function<bool(uint32_t fwId, uint32_t offset, const uint8_t* data, size_t len)> onOtaChunkReceived;
+    std::function<void(bool success, OtaStatus reason)> onOtaFinished;
 };
 
 class ConnectivityClient {
@@ -93,6 +103,17 @@ public:
 
     void requestTimeSync();
 
+    /**
+     * Uruchamia cykliczne pobieranie obrazu OTA porcjami przez BLELNServer.
+     */
+    bool startOtaTransfer(uint32_t fwId,
+                          uint32_t startOffset,
+                          uint32_t totalSize,
+                          uint16_t chunkSize = ConnectivityProtocol::MAX_OTA_CHUNK_DATA_LEN);
+
+    void cancelOtaTransfer();
+    bool isOtaTransferActive() const;
+
     State getState() const;
     bool isRunning() const;
     bool isTimeSynced() const;
@@ -103,7 +124,8 @@ private:
         None,
         ServerCheck,
         ApiTalk,
-        TimeSync
+        TimeSync,
+        OtaBurst
     };
 
     enum class AsyncEventType : uint8_t {
@@ -128,6 +150,7 @@ private:
     void handleScanDone(const bleln::DiscoveredDevice& res, uint32_t nowMs);
     void handleAuthorised(uint32_t nowMs);
     void handleMessageRx(const std::vector<uint8_t>& data, uint32_t nowMs);
+    void handleOtaChunkResponse(const OtaChunkResponseMsg& resp, uint32_t nowMs);
     void handleDisconnected(int reason, bool wasAuthorised, uint32_t nowMs);
     void handleAuthFailed(bleln::SessionFailReason reason, uint32_t nowMs);
 
@@ -135,6 +158,8 @@ private:
     void tickTimeouts(uint32_t nowMs);
 
     bool beginScan(ActiveJob job, uint32_t nowMs);
+    bool sendNextOtaChunkRequest(uint32_t nowMs);
+    bool hasPendingApiRequests() const;
     void beginDisconnect(uint32_t nowMs);
     void scheduleRetryOrFail(ApiError err, uint32_t nowMs);
     void finishActiveJobWithError(ApiError err, uint32_t nowMs);
@@ -153,13 +178,11 @@ private:
 
     mutable SemaphoreHandle_t mutex_ = nullptr;
 
-    // threads shared
     std::deque<ApiRequestMsg> apiQueue_;
     std::deque<AsyncEvent>    asyncEvents_;
     uint16_t                  nextRequestId_ = 1;
     bool                      forceTimeSync_ = false;
 
-    // state machine
     State          state_             = State::Stopped;
     ActiveJob      activeJob_         = ActiveJob::None;
     ApiRequestMsg  activeApiReq_{};
@@ -170,9 +193,18 @@ private:
     bool           timeSynced_        = false;
     uint8_t        retryCount_        = 0;
     bool           responseHandled_   = false;
+
+    // Stan transferu BLE OTA (wyłącznie z wątku loop())
+    bool     otaActive_            = false;
+    uint32_t otaFwId_              = 0;
+    uint32_t otaOffset_            = 0;
+    uint32_t otaTotalSize_         = 0;
+    uint16_t otaChunkSize_         = ConnectivityProtocol::MAX_OTA_CHUNK_DATA_LEN;
+    uint32_t otaBurstBytes_        = 0;
+    uint32_t nextOtaBurstMs_       = 0;
+    uint8_t  otaConsecutiveErrors_ = 0;
 };
 
 } // namespace connectivity
-
 
 #endif //MGLIGHTFW_CONNECTIVITYCLIENT_H

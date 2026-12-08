@@ -258,7 +258,7 @@ bool isValidConfigStatus(uint8_t raw) {
 }
 
 bool isValidOtaStatus(uint8_t raw) {
-    return raw <= static_cast<uint8_t>(OtaStatus::Error);
+    return raw <= static_cast<uint8_t>(OtaStatus::Unauthorized);
 }
 
 } // namespace
@@ -679,11 +679,16 @@ bool ConnectivityProtocol::decodeRebootAck(const uint8_t* data, size_t len, Rebo
 // ============================================================================
 
 bool ConnectivityProtocol::encodeOtaChunkRequest(const OtaChunkRequestMsg& msg, std::vector<uint8_t>& out) {
+    if (msg.fwId == 0 || msg.reqLen == 0 || msg.reqLen > MAX_OTA_CHUNK_DATA_LEN) {
+        out.clear();
+        return false;
+    }
+
     ByteWriter w(out, MAX_PACKET_SIZE);
     const bool ok = w.writeHeader(MsgType::OtaChunkRequest) &&
                     w.writeLe32(msg.fwId) &&
-                    w.writeLe16(msg.sector) &&
-                    w.writeLe16(msg.page);
+                    w.writeLe32(msg.offset) &&
+                    w.writeLe16(msg.reqLen);
     if (!ok) {
         out.clear();
     }
@@ -699,9 +704,12 @@ bool ConnectivityProtocol::decodeOtaChunkRequest(const uint8_t* data, size_t len
     ByteReader r(data, len);
     const bool ok = r.expectHeader(MsgType::OtaChunkRequest) &&
                     r.readLe32(out.fwId) &&
-                    r.readLe16(out.sector) &&
-                    r.readLe16(out.page) &&
-                    r.eof();
+                    r.readLe32(out.offset) &&
+                    r.readLe16(out.reqLen) &&
+                    r.eof() &&
+                    out.fwId != 0 &&
+                    out.reqLen > 0 &&
+                    out.reqLen <= MAX_OTA_CHUNK_DATA_LEN;
     if (!ok) {
         out = OtaChunkRequestMsg{};
     }
@@ -709,7 +717,8 @@ bool ConnectivityProtocol::decodeOtaChunkRequest(const uint8_t* data, size_t len
 }
 
 bool ConnectivityProtocol::encodeOtaChunkResponse(const OtaChunkResponseMsg& msg, std::vector<uint8_t>& out) {
-    if (!isValidOtaStatus(static_cast<uint8_t>(msg.status))) {
+    if (!isValidOtaStatus(static_cast<uint8_t>(msg.status)) ||
+        msg.data.size() > MAX_OTA_CHUNK_DATA_LEN) {
         out.clear();
         return false;
     }
@@ -717,9 +726,9 @@ bool ConnectivityProtocol::encodeOtaChunkResponse(const OtaChunkResponseMsg& msg
     ByteWriter w(out, MAX_PACKET_SIZE);
     const bool ok = w.writeHeader(MsgType::OtaChunkResponse) &&
                     w.writeLe32(msg.fwId) &&
-                    w.writeLe16(msg.sector) &&
-                    w.writeLe16(msg.page) &&
+                    w.writeLe32(msg.offset) &&
                     w.writeU8(static_cast<uint8_t>(msg.status)) &&
+                    w.writeLe16(msg.backoffMs) &&
                     w.writeBytes16(msg.data);
     if (!ok) {
         out.clear();
@@ -738,12 +747,13 @@ bool ConnectivityProtocol::decodeOtaChunkResponse(const uint8_t* data, size_t le
 
     const bool ok = r.expectHeader(MsgType::OtaChunkResponse) &&
                     r.readLe32(out.fwId) &&
-                    r.readLe16(out.sector) &&
-                    r.readLe16(out.page) &&
+                    r.readLe32(out.offset) &&
                     r.readU8(rawStatus) &&
                     isValidOtaStatus(rawStatus) &&
+                    r.readLe16(out.backoffMs) &&
                     r.readBytes16(out.data) &&
-                    r.eof();
+                    r.eof() &&
+                    out.data.size() <= MAX_OTA_CHUNK_DATA_LEN;
 
     if (!ok) {
         out = OtaChunkResponseMsg{};

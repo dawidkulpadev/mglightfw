@@ -76,10 +76,11 @@ enum class ConfigStatus : uint8_t {
 };
 
 enum class OtaStatus : uint8_t {
-    Ok       = 0,
-    NotFound = 1,
-    Busy     = 2,
-    Error    = 3
+    Ok           = 0,
+    NotFound     = 1,
+    Busy         = 2,
+    Error        = 3,
+    Unauthorized = 4
 };
 
 // ============================================================================
@@ -141,15 +142,15 @@ struct RebootAckMsg {
 
 struct OtaChunkRequestMsg {
     uint32_t fwId   = 0;
-    uint16_t sector = 0;
-    uint16_t page   = 0;
+    uint32_t offset = 0;
+    uint16_t reqLen = 0;
 };
 
 struct OtaChunkResponseMsg {
-    uint32_t             fwId   = 0;
-    uint16_t             sector = 0;
-    uint16_t             page   = 0;
-    OtaStatus            status = OtaStatus::Ok;
+    uint32_t             fwId      = 0;
+    uint32_t             offset    = 0;
+    OtaStatus            status    = OtaStatus::Ok;
+    uint16_t             backoffMs = 0;
     std::vector<uint8_t> data;
 };
 
@@ -165,6 +166,7 @@ public:
     static constexpr size_t  MAX_API_BODY_LEN      = 3900;
     static constexpr size_t  MAX_SHORT_STR_LEN     = 255;
     static constexpr size_t  MAX_WIFI_LIST_ENTRIES = 32;
+    static constexpr uint16_t MAX_OTA_CHUNK_DATA_LEN = 2048;
 
     static bool peekType(const uint8_t* data, size_t len, MsgType& outType);
 
