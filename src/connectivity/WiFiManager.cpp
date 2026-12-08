@@ -17,6 +17,7 @@
 
     Please feel free to contact me at any time by email <dawidkulpadev@gmail.com>
 */
+
 #include "WiFiManager.h"
 
 #include <ctime>

@@ -37,6 +37,44 @@
   BUGS:
     *
 
+    SCENARIUSZ:
+    Użytkownik ma 5 urządzeń do sterowania światłem i 2 sensory parametrów powietrza. Kupił je jednocześnie i teraz
+    chce wszystko połączyć. Podłącza do zasilania pierwsze urządzenie sterowania światłem. Urządzenie jest uruchamiane
+    po raz pierwszy więc wchodzi w tryb konfiguracji. W tym trybie staje się serwerem BLELN i
+    oczekuje na połączenie z aplikacją na telefonie. Użytkownik otwiera aplikacje, klika "szukaj urządzeń" i aplikacja
+    rozpoczyna automatyczne wyszukiwanie urządzeń MG i po znalezieniu oczekującego serwera BLELN urządzenia sterowania
+    światłem łączy się z nim i pobiera aktualne parametry zapisane w urządzeniu (na razie puste - parametry: WiFi SSID,
+    WiFi PSK, Picklock, Timezone, UserId, Rola, MacAddress). W tym momencie użytkownik wprowadza informacje o swojej sieci
+    domowej WIFI (hasło i ssid) (to jest ułatwione poprzez zgłaszanie przez urządzenie sterowania światłem sieci wifi które widzi),
+    nadaje nazwę urządzenia (tylko zapisana w bazie backend), gdzie urządzenie będzie pracować (to również tylko na potrzeby bazy
+    danych backend), sterfę czasową w której będzie urządzenie pracować oraz może zdefiniować czy urządzenie będzie zawsze
+    pracować jako serwer BLELN czy będzie działać w trybie automatycznym (czyli jest serwerem jeżeli nie widzi innego
+    serwera w zasięgu, a w przeciwnym przypadku będzie pracować w roli klienta BLELN). Po wpisaniu tych parametrów przez
+    użytkownika klika on "Zarejestruj", a wtedy telefon łączy się z backendem gdzie generowany jest certSign (???),
+    urządzenie jest wtedy też przypisywane do użytkownika w bazie danych i telefon odsyła wygenerowany certSign do
+    urządzenia sterowania światłem i pozostałe dane (WiFi SSID, WiFi psk, picklock, timezone, role, userId). Na tym
+    rejestracja urządzenia się kończy i jest ono teraz przypisane do konta użytkownika i urządzenie rozpoczyna normalną
+    pracę nie w trybie konfiguracji. Teraz nasz użytkownik rejestruje pozostałe urządzenia sterowania światłem w ten samo sposób.
+    Urządzenia parametrów powietrza rejestruje się w ten sposób z tą różnicą że nie przyjmują informacji o sieci WiFi (bo nie łączą
+    się z nią) oraz o roli.
+
+    Teraz użytkownik ma zarejestrowane wszystkie urządzenia które włączaja już teraz w jednym momencie.
+    Lampy rozpoczynają szukanie serwerów BLELN. Ponieważ wszystkie uruchomiły się jednocześnie to nie znajdują żadnego serwera
+    i tu istnieje jakiś mechanizm zabezpieczający przed przejściem wszystkich na raz w stan serwera. Tylko jeden przechodzi w stan serwera,
+    a reszta w stan klienta. Od tego momentu sterowniki lamp które są w trybie klienta co jakieś 10min szukają serwera BLELN i łączą się
+    z nim żeby pobrać za jego pośrednictwem dane konfiguracyjne świecenia lampą. Podobnie
+    sensory parametrów powietrza raz na jakiś czas szukają serwera BLELN żeby wysłać na serwer parametry powietrza. Każde połączenie
+    z serwerem zapisuje też w bazie danych że dane urządzenie się łączyło i nadal działa (taka detekcja ewentualnego zawieszenia/uszkodzenia
+    urządzenia). Jeżeli z jakiegoś powodu urządzenie sterowania lampą w trybie serwera się wyłączy i inne lampy klienckie nie znajdą serwera
+    to jedna z lamp klienckich staje się automatycznie serwerem. Ponieważ urządzenia klienckie nie mają dostępu do internetu to synchronizują
+    swój czas przez odpowiedni mechanizm protokołu komunikacji BLELN.
+
+    Pewnego dnia na serwerze pojawia się nowa wersja oprogramowania dla urządzeń lamp. Urządzenia użytkownika są w starszej
+    wersji więc użytkownik widzi w aplikacji informację o możliwości aktualizacji. Użytkownik może zdecydować w którym momencie zezwolić na aktualizację.
+    W nocy nasz użytkownik decyduje że to ten moment. W aplikacji przy każdej z lamp klika "Aktualizuj". Powoduje to zapisanie na serwerze flagi zezwalającej na aktualizację.
+    Przy następnej komunikacji urządzenia sterowania lampą z serwerem, urządzenie sterowania otrzymuje w odpowiedzi flagę pozwalającą na aktualizacje.
+    W odpowiedzi na to urządzenie przeprowadza aktualizację swojego softu. Taka procedura ma też zastosowanie do innych urządzeń systemu które będą otrzymywały
+    nowe wersje oprogramowania.
 */
 #include <Arduino.h>
 
@@ -47,6 +85,8 @@
 #include <string>
 
 #include <Ticker.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 #include "DeviceConfig.h"
 #include "InternalTempSensor.h"
@@ -57,11 +97,12 @@
 
 namespace {
 
-constexpr uint8_t  PRODUCT_GENERATION        = 2;
-constexpr uint32_t API_TALK_INTERVAL_MS      = 60UL * 1000UL;
-constexpr uint32_t API_RETRY_NOT_READY_MS    = 5UL * 1000UL;
-constexpr uint32_t CONFIG_LED_BLINK_MS       = 250UL;
-constexpr uint32_t STACK_LOG_INTERVAL_MS     = 10000UL;
+constexpr uint8_t  PRODUCT_GENERATION            = 2;
+constexpr uint32_t API_TALK_INTERVAL_MS          = 10UL * 60UL * 1000UL; // 10 min (zgodnie ze scenariuszem)
+constexpr uint32_t API_RETRY_NOT_READY_MS        = 5UL * 1000UL;
+constexpr uint32_t API_RETRY_ON_ERROR_MS         = 20UL * 1000UL;        // Szybkie ponowienie po błędzie / zmianie serwera
+constexpr uint32_t CONFIG_LED_BLINK_MS           = 250UL;
+constexpr uint32_t STACK_LOG_INTERVAL_MS         = 10000UL;
 
 constexpr int      FACTORY_RESET_HOLD_SEC        = 6; // Przycisk trzymany > 5 s
 constexpr int      FACTORY_RESET_BLINKS_CNT      = 6;
@@ -69,41 +110,114 @@ constexpr uint32_t FACTORY_RESET_BLINKS_INTERVAL = 200;
 
 constexpr BaseType_t CON_LOOP_CORE = (portNUM_PROCESSORS > 1) ? 1 : 0;
 
+class ScopedMutex {
+public:
+    ScopedMutex(SemaphoreHandle_t mtx, TickType_t timeout = pdMS_TO_TICKS(100))
+        : mtx_(mtx) {
+        if (mtx_ != nullptr) {
+            locked_ = (xSemaphoreTake(mtx_, timeout) == pdTRUE);
+        }
+    }
+
+    ~ScopedMutex() {
+        if (locked_ && mtx_ != nullptr) {
+            xSemaphoreGive(mtx_);
+        }
+    }
+
+    bool locked() const { return locked_; }
+
+    ScopedMutex(const ScopedMutex&) = delete;
+    ScopedMutex& operator=(const ScopedMutex&) = delete;
+
+private:
+    SemaphoreHandle_t mtx_;
+    bool              locked_ = false;
+};
+
 /**
- * Adapter łączący istniejącą klasę DeviceConfig z interfejsem connectivity::IConfigStorage.
+ * Adapter łączący DeviceConfig z connectivity::IConfigStorage
  */
 class DeviceConfigStorageAdapter : public connectivity::IConfigStorage {
 public:
-    explicit DeviceConfigStorageAdapter(DeviceConfig& cfg) : cfg_(cfg) {}
+    DeviceConfigStorageAdapter(DeviceConfig& cfg, SemaphoreHandle_t& mtx)
+        : cfg_(cfg), mtx_(mtx) {}
 
-    std::string getWifiSsid() const override { return cfg_.getSsid(); }
-    bool setWifiSsid(const std::string& ssid) override { cfg_.setSsid(ssid); return true; }
-    bool setWifiPsk(const std::string& psk) override { cfg_.setPsk(psk); return true; }
+    std::string getWifiSsid() const override {
+        ScopedMutex lock(mtx_);
+        return lock.locked() ? cfg_.getSsid() : std::string{};
+    }
 
-    std::string getPicklock() const override { return cfg_.getPicklock(); }
-    bool setPicklock(const std::string& picklock) override { cfg_.setPicklock(picklock); return true; }
+    bool setWifiSsid(const std::string& ssid) override {
+        ScopedMutex lock(mtx_);
+        if (!lock.locked()) return false;
+        cfg_.setSsid(ssid);
+        return true;
+    }
 
-    std::string getTimezone() const override { return cfg_.getTimezone(); }
-    bool setTimezone(const std::string& tz) override { cfg_.setTimezone(tz); return true; }
+    bool setWifiPsk(const std::string& psk) override {
+        ScopedMutex lock(mtx_);
+        if (!lock.locked()) return false;
+        cfg_.setPsk(psk);
+        return true;
+    }
 
-    char getRole() const override { return cfg_.getRole(); }
-    bool setRole(char role) override { cfg_.setRole(role); return true; }
+    std::string getPicklock() const override {
+        ScopedMutex lock(mtx_);
+        return lock.locked() ? cfg_.getPicklock() : std::string{};
+    }
+
+    bool setPicklock(const std::string& picklock) override {
+        ScopedMutex lock(mtx_);
+        if (!lock.locked()) return false;
+        cfg_.setPicklock(picklock);
+        return true;
+    }
+
+    std::string getTimezone() const override {
+        ScopedMutex lock(mtx_);
+        return lock.locked() ? cfg_.getTimezone() : std::string{};
+    }
+
+    bool setTimezone(const std::string& tz) override {
+        ScopedMutex lock(mtx_);
+        if (!lock.locked()) return false;
+        cfg_.setTimezone(tz);
+        return true;
+    }
+
+    char getRole() const override {
+        ScopedMutex lock(mtx_);
+        return lock.locked() ? cfg_.getRole() : DEVICE_CONFIG_ROLE_AUTO;
+    }
+
+    bool setRole(char role) override {
+        ScopedMutex lock(mtx_);
+        if (!lock.locked()) return false;
+        cfg_.setRole(role);
+        return true;
+    }
 
     bool setUserIdAndCertSign(int32_t userId,
                               const uint8_t certSign[bleln::BLELNCrypto::P256_SIG_LEN]) override {
+        ScopedMutex lock(mtx_);
+        if (!lock.locked()) return false;
         cfg_.setUid(std::to_string(userId));
-        cfg_.setCertSign(certSign); // Wymaga metody setCertSign(const uint8_t*) w DeviceConfig
+        cfg_.setCertSign(certSign);
         return true;
     }
 
     bool commit() override {
+        ScopedMutex lock(mtx_, pdMS_TO_TICKS(500));
+        if (!lock.locked()) return false;
         cfg_.writeBaseConfig();
         cfg_.writeIdConfig();
         return true;
     }
 
 private:
-    DeviceConfig& cfg_;
+    DeviceConfig&      cfg_;
+    SemaphoreHandle_t& mtx_;
 };
 
 int32_t parseUserId(const std::string& uidStr) {
@@ -153,16 +267,20 @@ const char* operatingModeName(connectivity::OperatingMode mode) {
 
 int deviceMode = DEVICE_MODE_NORMAL;
 
+SemaphoreHandle_t configsMtx = nullptr;
 DeviceConfig configs;
-DeviceConfigStorageAdapter configStorage(configs);
+DeviceConfigStorageAdapter configStorage(configs, configsMtx);
 connectivity::Connectivity connectivityMgr;
 PWMLed light(0, pinout_intensity, 200);
 
 Ticker configButtonTicker;
 
 std::atomic<bool> runConnectivity{false};
+std::atomic<bool> connectivityTaskExited{true};
 std::atomic<bool> factoryResetRequested{false};
+std::atomic<bool> apiRetrySoon{false};
 
+bool     waitButtonRelease = false;
 int      btnPressCnt       = 0;
 uint32_t lastLedChangeMs   = 0;
 uint8_t  ledState          = LOW;
@@ -174,8 +292,8 @@ uint32_t nextApiTalkMs     = 0;
 
 int nowDayTime() {
     struct tm timeinfo{};
-    if (!getLocalTime(&timeinfo, 10)) {
-        return 0;
+    if (!getLocalTime(&timeinfo, 0)) {
+        return -1;
     }
     return timeinfo.tm_hour * 3600 + timeinfo.tm_min * 60 + timeinfo.tm_sec;
 }
@@ -193,9 +311,17 @@ void printHello() {
 }
 
 void performFactoryReset() {
+    configButtonTicker.detach();
     runConnectivity.store(false);
+
+    const uint32_t waitStart = millis();
+    while (!connectivityTaskExited.load() && (millis() - waitStart) < 2000UL) {
+        delay(10);
+    }
+
     connectivityMgr.stop(true);
-    light.setIntensity(0);
+    light.setIntensity(0.0f);
+    digitalWrite(pinout_fan, LOW);
 
     for (int i = 0; i < FACTORY_RESET_BLINKS_CNT; ++i) {
         digitalWrite(pinout_sys_led, LOW);
@@ -204,12 +330,25 @@ void performFactoryReset() {
         delay(FACTORY_RESET_BLINKS_INTERVAL);
     }
 
-    configs.factoryReset();
+    {
+        ScopedMutex lock(configsMtx, pdMS_TO_TICKS(500));
+        configs.factoryReset();
+    }
     esp_restart();
 }
 
 void countButtonPressPeriod() {
-    if (digitalRead(pinout_switch) == LOW) {
+    const bool pressed = (digitalRead(pinout_switch) == LOW);
+
+    if (waitButtonRelease) {
+        if (!pressed) {
+            waitButtonRelease = false;
+        }
+        btnPressCnt = 0;
+        return;
+    }
+
+    if (pressed) {
         ++btnPressCnt;
         if (btnPressCnt >= FACTORY_RESET_HOLD_SEC) {
             factoryResetRequested.store(true);
@@ -236,6 +375,7 @@ void connectivityLoopTask(void* /*arg*/) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
+    connectivityTaskExited.store(true);
     vTaskDelete(nullptr);
 }
 
@@ -246,34 +386,48 @@ void handleDayConfigApiResponse(uint16_t /*requestId*/,
     if (err != connectivity::ApiError::Ok || httpCode != 200) {
         Serial.printf("main - API Talk failed (err=%u, http=%u): %s\r\n",
                       static_cast<unsigned>(err), httpCode, body.c_str());
+        apiRetrySoon.store(true);
         return;
     }
 
     bool changed = false;
-    int val = 0;
+    int ds = 0, de = 0, ssd = 0, srd = 0, dli = 0;
 
-    val = getUIntValue(body, "\"DLI\":");
-    if (val >= 0 && val != configs.getDli()) { configs.setDli(val); changed = true; }
+    {
+        ScopedMutex lock(configsMtx, pdMS_TO_TICKS(200));
+        if (!lock.locked()) {
+            Serial.println("[W] main - Could not lock configsMtx to apply day config");
+            return;
+        }
 
-    val = getUIntValue(body, "\"DS\":");
-    if (val >= 0 && val != configs.getDs())  { configs.setDs(val);  changed = true; }
+        int val = getUIntValue(body, "\"DLI\":");
+        if (val >= 0 && val != configs.getDli()) { configs.setDli(val); changed = true; }
 
-    val = getUIntValue(body, "\"DE\":");
-    if (val >= 0 && val != configs.getDe())  { configs.setDe(val);  changed = true; }
+        val = getUIntValue(body, "\"DS\":");
+        if (val >= 0 && val != configs.getDs())  { configs.setDs(val);  changed = true; }
 
-    val = getUIntValue(body, "\"SSD\":");
-    if (val >= 0 && val != configs.getSsd()) { configs.setSsd(val); changed = true; }
+        val = getUIntValue(body, "\"DE\":");
+        if (val >= 0 && val != configs.getDe())  { configs.setDe(val);  changed = true; }
 
-    val = getUIntValue(body, "\"SRD\":");
-    if (val >= 0 && val != configs.getSrd()) { configs.setSrd(val); changed = true; }
+        val = getUIntValue(body, "\"SSD\":");
+        if (val >= 0 && val != configs.getSsd()) { configs.setSsd(val); changed = true; }
+
+        val = getUIntValue(body, "\"SRD\":");
+        if (val >= 0 && val != configs.getSrd()) { configs.setSrd(val); changed = true; }
+
+        ds  = configs.getDs();
+        de  = configs.getDe();
+        ssd = configs.getSsd();
+        srd = configs.getSrd();
+        dli = configs.getDli();
+
+        if (changed) {
+            configs.writeDayConfig();
+        }
+    }
 
     Serial.printf("main - Day config received | DS:%d DE:%d SSD:%d SRD:%d DLI:%d (changed=%d)\r\n",
-                  configs.getDs(), configs.getDe(), configs.getSsd(), configs.getSrd(),
-                  configs.getDli(), changed ? 1 : 0);
-
-    if (changed) {
-        configs.writeDayConfig();
-    }
+                  ds, de, ssd, srd, dli, changed ? 1 : 0);
 }
 
 connectivity::ConnectivityOptions buildConnectivityOptions() {
@@ -285,7 +439,6 @@ connectivity::ConnectivityOptions buildConnectivityOptions() {
     opts.httpServiceUuid   = BLELN_HTTP_REQUESTER_UUID;
     opts.configServiceUuid = BLELN_CONFIG_UUID;
 
-    // Tożsamość BLELN (142 B certyfikat binarny)
     const uint64_t fmac = ESP.getEfuseMac();
     opts.identity.selfCert.certVersion = bleln::BLELNIdentity::CERT_FORMAT_VERSION;
     opts.identity.selfCert.generation  = PRODUCT_GENERATION;
@@ -298,19 +451,15 @@ connectivity::ConnectivityOptions buildConnectivityOptions() {
     std::memcpy(opts.identity.certSignature, configs.getCertSign(), bleln::BLELNCrypto::P256_SIG_LEN);
     std::memcpy(opts.identity.manufacturerPubKey, configs.getManuPubKey(), bleln::BLELNCrypto::P256_PUB_KEY_RAW_LEN);
 
-    // UWAGA: Jeśli w DeviceConfig masz jeszcze stary podpis nad formatem CSV zamiast nowego
-    // binarnego TBS (78 B), ustaw tymczasowo verifySelfCert = false do czasu wygenerowania nowego podpisu.
     opts.verifySelfCert = true;
 
-    // Sieć Wi-Fi i backend HTTPS
-    opts.wifiSsid                = configs.getSsid();
-    opts.wifiPsk                 = configs.getPsk();
-    opts.timezone                = configs.getTimezone();
-    opts.httpConfig.baseUrl      = api_url;
+    opts.wifiSsid                    = configs.getSsid();
+    opts.wifiPsk                     = configs.getPsk();
+    opts.timezone                    = configs.getTimezone();
+    opts.httpConfig.baseUrl          = api_url;
     opts.httpConfig.caCertBundle     = rootca_crt_bundle_start;
     opts.httpConfig.caCertBundleSize = rootca_crt_bundle_size;
 
-    // Tryb konfiguracji (onboarding)
     opts.configStorage  = &configStorage;
     opts.configWifiScan = true;
 
@@ -330,22 +479,24 @@ void setup() {
     digitalWrite(pinout_fan, LOW);
     digitalWrite(pinout_sys_led, LOW);
 
+    bool buttonPressedAtBoot = false;
+    if (digitalRead(pinout_switch) == LOW) {
+        delay(30);
+        if (digitalRead(pinout_switch) == LOW) {
+            buttonPressedAtBoot = true;
+        }
+    }
+
     Serial.begin(115200);
     Serial.println("");
     delay(1000);
     printHello();
-    delay(5000);
+    delay(2000);
 
-    bool buttonPressed = false;
-    if (digitalRead(pinout_switch) == LOW) {
-        delay(25);
-        if (digitalRead(pinout_switch) == LOW) {
-            buttonPressed = true;
-        }
-    }
-
+    configsMtx = xSemaphoreCreateMutex();
     configs.loadConfig();
-    if (buttonPressed || parseUserId(configs.getUid()) == bleln::BLELNIdentity::UNASSIGNED_USER_ID) {
+
+    if (buttonPressedAtBoot || parseUserId(configs.getUid()) == bleln::BLELNIdentity::UNASSIGNED_USER_ID) {
         Serial.println("Device: Config mode");
         deviceMode = DEVICE_MODE_CONFIG;
     } else {
@@ -373,15 +524,17 @@ void setup() {
         Serial.printf("Day config:\r\n\tDLI: %d\r\n\tDS: %d\r\n\tDE: %d\r\n\tSSD: %d\r\n\tSRD: %d\r\n",
                       configs.getDli(), configs.getDs(), configs.getDe(), configs.getSsd(), configs.getSrd());
     } else {
-        light.setIntensity(0);
+        light.setIntensity(0.0f);
     }
 
+    waitButtonRelease = (digitalRead(pinout_switch) == LOW);
     configButtonTicker.attach(1, countButtonPressPeriod);
     digitalWrite(pinout_sys_led, HIGH);
 
-    nextApiTalkMs = millis() + 10000UL; // Pierwsze zapytanie po ustabilizowaniu roli
+    nextApiTalkMs = millis() + 10000UL;
 
     runConnectivity.store(true);
+    connectivityTaskExited.store(false);
     xTaskCreatePinnedToCore(
         connectivityLoopTask,
         "conlp",
@@ -410,12 +563,28 @@ void loop() {
         return;
     }
 
-    // Tryb normalny: sterowanie światłem i chłodzeniem
-    const float intensity = configs.getSunIntensity(nowDayTime(), light.getIntensity());
-    light.setIntensity(intensity);
-    digitalWrite(pinout_fan, (intensity > 30.0f) ? HIGH : LOW);
+    if (connectivityMgr.isTimeSynced()) {
+        const int dayTime = nowDayTime();
+        if (dayTime >= 0) {
+            float intensity = 0.0f;
+            {
+                ScopedMutex lock(configsMtx, pdMS_TO_TICKS(20));
+                if (lock.locked()) {
+                    intensity = configs.getSunIntensity(static_cast<uint32_t>(dayTime), light.getIntensity());
+                }
+            }
+            light.setIntensity(intensity);
+            digitalWrite(pinout_fan, (intensity > 30.0f) ? HIGH : LOW);
+        }
+    } else {
+        light.setIntensity(0.0f);
+        digitalWrite(pinout_fan, LOW);
+    }
 
-    // Okresowe odpytanie backendu o konfigurację dnia
+    if (apiRetrySoon.exchange(false)) {
+        nextApiTalkMs = now + API_RETRY_ON_ERROR_MS;
+    }
+
     if (static_cast<int32_t>(now - nextApiTalkMs) >= 0) {
         if (connectivityMgr.isReadyForApi()) {
             const float temp = InternalTempSensor_read();
@@ -423,10 +592,18 @@ void loop() {
             std::snprintf(payload, sizeof(payload), R"({"fv":%d,"t":%d})",
                           fw_version, static_cast<int>(temp));
 
+            std::string picklock;
+            {
+                ScopedMutex lock(configsMtx, pdMS_TO_TICKS(50));
+                if (lock.locked()) {
+                    picklock = configs.getPicklock();
+                }
+            }
+
             const uint16_t reqId = connectivityMgr.requestApiTalk(
                 connectivity::HttpMethod::Post,
                 "device/light/request-config",
-                configs.getPicklock(),
+                picklock,
                 payload
             );
 

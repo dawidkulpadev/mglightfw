@@ -145,6 +145,7 @@ private:
     static uint32_t nowMs();
 
     bleln::BLELNRadio&          radio_;
+    const bleln::BLELNIdentity& identity_;
     bleln::BLELNClientTransport transport_;
 
     ClientConfig config_{};

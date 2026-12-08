@@ -37,9 +37,10 @@ public:
     BLELNServerTransport& operator=(BLELNServerTransport&&) = delete;
 
     bool start(const std::string& serviceUuid,
-               UserMatchPolicy matchPolicy,
-               ServerCallbacks callbacks,
-               const std::string& advName = "");
+           UserMatchPolicy matchPolicy,
+           ServerCallbacks callbacks,
+           const std::string& advName = "",
+           bool isForceServer = false);
 
 
     void stop();

@@ -273,7 +273,7 @@ HttpApiResponse HttpApiClient::executeRequest(const HttpApiRequest& req) {
         return resp;
     }
 
-    if (config_.caCertBundle != nullptr) {
+    if (config_.caCertBundle != nullptr && config_.caCertBundleSize > 0) {
         tlsClient->setCACertBundle(config_.caCertBundle, config_.caCertBundleSize);
     }
 

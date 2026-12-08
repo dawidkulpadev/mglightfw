@@ -5,9 +5,6 @@
 #ifndef MGLIGHTFW_BLELNDEFS_H
 #define MGLIGHTFW_BLELNDEFS_H
 
-#ifndef BLELN_DEFS_H
-#define BLELN_DEFS_H
-
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -67,6 +64,5 @@ struct ClientCallbacks {
 
 } // namespace bleln
 
-#endif // BLELN_DEFS_H
 
 #endif //MGLIGHTFW_BLELNDEFS_H

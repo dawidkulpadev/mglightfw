@@ -47,6 +47,8 @@ struct ServerConfig {
     std::string      advName;                         // Nazwa w Scan Response (pusta = domyślna z BLELNRadio)
     HttpClientConfig httpConfig{};
     bool             allowDemotion            = true; // true dla roli AUTO, false dla wymuszonego SERVER
+    uint32_t initialOtherServerCheckMinMs = 15000;  // Pierwsze sprawdzenie po promocji
+    uint32_t initialOtherServerCheckMaxMs = 25000;
     uint32_t         otherServerCheckIntervalMs = 300000; // 5 min
     uint32_t         otherServerScanDurationMs  = 5000;
     uint32_t         drainTimeoutMs             = 10000;  // Maksymalny czas na dokończenie bieżących requestów przed degradacją
@@ -111,7 +113,7 @@ private:
     void sendBleApiError(uint16_t connHandle, uint16_t requestId, ApiError err);
     void deliverLocalResponses();
     void startOtherServerScan(uint32_t now);
-    bool peerHasHigherPriority(const NimBLEAddress& otherAddr) const;
+    uint32_t randomRangeMs(uint32_t minMs, uint32_t maxMs) const;
 
     static uint32_t nowMs();
 
@@ -135,7 +137,7 @@ private:
 
     // state machine
     std::atomic<State> state_{State::Stopped};
-    uint32_t           lastOtherServerCheckMs_ = 0;
+    uint32_t nextOtherServerCheckMs_ = 0;
     uint32_t           stateEnteredMs_         = 0;
     bool               wifiFailureReported_    = false;
 };

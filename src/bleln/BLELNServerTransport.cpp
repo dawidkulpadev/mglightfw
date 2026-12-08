@@ -66,10 +66,11 @@ BLELNServerTransport::~BLELNServerTransport() {
     stop();
 }
 
-bool BLELNServerTransport::start(const std::string& serviceUuid,
-                                 UserMatchPolicy matchPolicy,
-                                 ServerCallbacks callbacks,
-                                 const std::string& advName) {
+    bool BLELNServerTransport::start(const std::string& serviceUuid,
+                                     UserMatchPolicy matchPolicy,
+                                     ServerCallbacks callbacks,
+                                     const std::string& advName,
+                                     bool isForceServer)  {
     if (running_.load()) {
         stop();
     }
@@ -162,7 +163,8 @@ bool BLELNServerTransport::start(const std::string& serviceUuid,
         svc->start();
     }
 
-    if (!radio_.startAdvertising(serviceUuid, advName)) {
+    const AdvMetadata advMeta = AdvMetadata::fromIdentity(identity_, isForceServer);
+    if (!radio_.startAdvertising(serviceUuid, advName, &advMeta)) {
         stop();
         return false;
     }

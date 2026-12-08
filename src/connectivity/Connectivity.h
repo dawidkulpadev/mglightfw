@@ -43,7 +43,7 @@
 namespace connectivity {
 
 enum class DeviceRole : uint8_t {
-    Auto,        // 'A' — startuje jako klient, awansuje na serwer przy braku innego serwera
+    Auto,        // 'A' — start jako klient, awans na serwer przy braku innego serwera
     ForceServer, // 'S' — zawsze serwer (z retry Wi-Fi, bez degradacji)
     ForceClient  // 'C' — zawsze klient (nigdy nie włącza Wi-Fi ani serwera)
 };
@@ -84,12 +84,14 @@ struct ConnectivityOptions {
     bool                  configWifiScan   = true;
 
     // Parametry przełączania ról i ochrony przed split-brain
-    uint32_t              initialCheckMinMs          = 2000;
-    uint32_t              initialCheckMaxMs          = 10000;
-    uint32_t              serverCheckIntervalMs      = 300000; // 5 min
-    uint32_t              otherServerCheckIntervalMs = 300000; // 5 min
-    uint32_t              finalPrePromoteScanMs      = 2500;   // Ostatni skan po połączeniu z Wi-Fi
-    uint32_t              wifiRetryCooldownMs        = 30000;  // Backoff po nieudanym połączeniu z Wi-Fi
+    uint32_t initialCheckMinMs            = 1500;
+    uint32_t initialCheckMaxMs            = 18000;  // Rozrzut startowy dla grupy lamp po powrocie zasilania
+    uint32_t serverCheckIntervalMs        = 300000; // 5 min
+    uint32_t initialOtherServerCheckMinMs = 15000;  // Pierwsze sprawdzenie kolizji po promocji
+    uint32_t initialOtherServerCheckMaxMs = 25000;
+    uint32_t otherServerCheckIntervalMs   = 300000; // 5 min
+    uint32_t finalPrePromoteScanMs        = 2500;
+    uint32_t wifiRetryCooldownMs          = 30000;
 };
 
 struct ConnectivityEvents {

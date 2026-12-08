@@ -40,6 +40,7 @@ namespace connectivity {
 
 ConnectivityClient::ConnectivityClient(bleln::BLELNRadio& radio, const bleln::BLELNIdentity& identity)
     : radio_(radio),
+      identity_(identity),
       transport_(radio, identity) {
     mutex_ = xSemaphoreCreateMutex();
 }
@@ -541,18 +542,27 @@ void ConnectivityClient::tickTimeouts(uint32_t now) {
 bool ConnectivityClient::beginScan(ActiveJob job, uint32_t now) {
     activeJob_ = job;
 
-    const bool stopOnFirst = (job == ActiveJob::ServerCheck);
+    const bleln::ScanSelectionMode mode =
+        (job == ActiveJob::ServerCheck)
+            ? bleln::ScanSelectionMode::FirstMatch
+            : bleln::ScanSelectionMode::StrongestRssi;
+
+    bleln::ScanFilter filter{};
+    filter.requireMeta     = true;
+    filter.matchUserTag    = true;
+    filter.expectedUserTag = bleln::AdvMetadata::computeUserTag(identity_.getMyUserId());
 
     const bool started = radio_.startServiceScan(
         config_.serviceUuid,
         config_.scanDurationMs,
         [this](const bleln::DiscoveredDevice& res) {
             AsyncEvent ev{};
-            ev.type = AsyncEventType::ScanDone;
+            ev.type       = AsyncEventType::ScanDone;
             ev.scanResult = res;
             pushAsyncEvent(std::move(ev));
         },
-        stopOnFirst
+        mode,
+        filter
     );
 
     if (!started) {

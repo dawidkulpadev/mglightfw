@@ -14,8 +14,8 @@ namespace bleln {
 enum class DeviceType : uint8_t {
     Unknown         = 0,
     LightController = 1,
-    AirSensor       = 2,
-    SoilSensor      = 3,
+    SoilSensor      = 2,
+    AirSensor       = 3,
     MobileApp       = 4
 };
 

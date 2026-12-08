@@ -17,11 +17,18 @@
 
     Please feel free to contact me at any time by email <dawidkulpadev@gmail.com>
 */
+
 #include "ConnectivityServer.h"
 
 #include <utility>
 
 #include <esp_timer.h>
+
+#if __has_include(<esp_random.h>)
+    #include <esp_random.h>
+#else
+    #include <esp_system.h>
+#endif
 
 namespace connectivity {
 
@@ -94,15 +101,22 @@ bool ConnectivityServer::start(const ServerConfig& config, ServerEvents events) 
         config_.serviceUuid,
         bleln::UserMatchPolicy::SameUserOnly,
         std::move(cbs),
-        config_.advName
+        config_.advName,
+        !config_.allowDemotion
     );
+
+
     if (!bleStarted) {
         httpClient_.stop();
         return false;
     }
 
     const uint32_t now      = nowMs();
-    lastOtherServerCheckMs_ = now;
+    nextOtherServerCheckMs_ = now + randomRangeMs(
+        config_.initialOtherServerCheckMinMs,
+        config_.initialOtherServerCheckMaxMs
+    );
+
     stateEnteredMs_         = now;
     wifiFailureReported_    = false;
     state_.store(State::Active);
@@ -212,7 +226,7 @@ void ConnectivityServer::loop() {
             wifiManager_.isConnected() &&
             !transport_.hasConnectedPeers() &&
             httpClient_.getPendingCount() == 0 &&
-            (now - lastOtherServerCheckMs_) >= config_.otherServerCheckIntervalMs) {
+            static_cast<int32_t>(now - nextOtherServerCheckMs_) >= 0) {
             startOtherServerScan(now);
         }
         return;
@@ -239,7 +253,7 @@ void ConnectivityServer::loop() {
         }
 
         if (done) {
-            lastOtherServerCheckMs_ = now;
+            nextOtherServerCheckMs_ = now + config_.otherServerCheckIntervalMs;
             if (higherFound) {
                 radio_.stopAdvertising();
                 stateEnteredMs_ = now;
@@ -457,7 +471,7 @@ void ConnectivityServer::deliverLocalResponses() {
 // Elekcja innego serwera z deterministycznym tie-breakerem po MAC
 // ============================================================================
 
-void ConnectivityServer::startOtherServerScan(uint32_t now) {
+    void ConnectivityServer::startOtherServerScan(uint32_t now) {
     if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
         scanFinished_              = false;
         higherPriorityServerFound_ = false;
@@ -467,30 +481,43 @@ void ConnectivityServer::startOtherServerScan(uint32_t now) {
     stateEnteredMs_ = now;
     state_.store(State::ScanningOtherServer);
 
+    bleln::ScanFilter filter{};
+    filter.requireMeta     = true;
+    filter.matchUserTag    = true;
+    filter.expectedUserTag = bleln::AdvMetadata::computeUserTag(identity_.getMyUserId());
+
+    const bool ownForceServer = !config_.allowDemotion;
+
     const bool started = radio_.startServiceScan(
         config_.serviceUuid,
         config_.otherServerScanDurationMs,
-        [this](const bleln::DiscoveredDevice& res) {
-            const bool higher = res.found && peerHasHigherPriority(res.address);
+        [this, ownForceServer](const bleln::DiscoveredDevice& res) {
+            const bool higher = res.found && bleln::BLELNRadio::hasHigherServerPriority(
+                res.meta.isForceServer, res.address,
+                ownForceServer, radio_.getOwnAddress()
+            );
             if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
                 scanFinished_              = true;
                 higherPriorityServerFound_ = higher;
                 xSemaphoreGive(mutex_);
             }
         },
-        false
+        bleln::ScanSelectionMode::HighestPriority,
+        filter
     );
 
     if (!started) {
-        lastOtherServerCheckMs_ = now;
+        nextOtherServerCheckMs_ = now + config_.otherServerCheckIntervalMs;
         state_.store(State::Active);
     }
 }
 
-bool ConnectivityServer::peerHasHigherPriority(const NimBLEAddress& otherAddr) const {
-    const std::string otherStr = otherAddr.toString();
-    const std::string ownStr   = radio_.getOwnAddress().toString();
-    return otherStr > ownStr;
+uint32_t ConnectivityServer::randomRangeMs(uint32_t minMs, uint32_t maxMs) const {
+    if (maxMs <= minMs) {
+        return minMs;
+    }
+    const uint32_t span = maxMs - minMs;
+    return minMs + (esp_random() % (span + 1u));
 }
 
 uint32_t ConnectivityServer::nowMs() {

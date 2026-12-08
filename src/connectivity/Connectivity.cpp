@@ -392,6 +392,11 @@ void Connectivity::enterPromotingFinalScan(uint32_t now) {
     stateEnteredMs_ = now;
     setMode(OperatingMode::PromotingFinalScan, OperatingMode::Stopped);
 
+    bleln::ScanFilter filter{};
+    filter.requireMeta     = true;
+    filter.matchUserTag    = true;
+    filter.expectedUserTag = bleln::AdvMetadata::computeUserTag(identity_.getMyUserId());
+
     const bool started = radio_.startServiceScan(
         options_.httpServiceUuid,
         options_.finalPrePromoteScanMs,
@@ -399,7 +404,8 @@ void Connectivity::enterPromotingFinalScan(uint32_t now) {
             finalScanFoundServer_.store(res.found);
             finalScanDone_.store(true);
         },
-        true
+        bleln::ScanSelectionMode::FirstMatch,
+        filter
     );
 
     if (!started) {
@@ -437,6 +443,8 @@ void Connectivity::enterServerMode() {
     srvCfg.httpConfig                 = options_.httpConfig;
     srvCfg.allowDemotion              = (options_.role == DeviceRole::Auto);
     srvCfg.otherServerCheckIntervalMs = options_.otherServerCheckIntervalMs;
+    srvCfg.initialOtherServerCheckMinMs = options_.initialOtherServerCheckMinMs;
+    srvCfg.initialOtherServerCheckMaxMs = options_.initialOtherServerCheckMaxMs;
 
     ServerEvents srvEv{};
     srvEv.onLocalApiResponse = [this](uint16_t reqId, ApiError err, uint16_t httpStatus, const std::string& body) {
